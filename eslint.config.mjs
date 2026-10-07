@@ -49,6 +49,14 @@ const eslintConfig = defineConfig([
       "react/prop-types": "off",
     },
   },
+  {
+    // Electron ana süreci ve korumalı preload CommonJS olarak yüklenir.
+    files: ["desktop/**/*.cjs"],
+    languageOptions: { sourceType: "commonjs" },
+    rules: {
+      "@typescript-eslint/no-require-imports": "off",
+    },
+  },
 ]);
 
 export default eslintConfig;

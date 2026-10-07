@@ -24,6 +24,20 @@ function planScore(plan, session, roundNumber, buy) {
   return evidence * (0.65 + confidence / 300) + buyMatch - usedRecently + deterministicVariation;
 }
 
+const ROUND_SECONDS = 115;
+
+/** GSI saatinden aktif plan aşamasını bulur; arayüzdeki zamanlayıcıyla aynı kural. */
+export function livePhaseIndex(plan, clock, now = Date.now()) {
+  const phases = Array.isArray(plan?.phases) ? plan.phases : [];
+  if (!phases.length || !clock) return -1;
+  if (clock.phase === "bomb" || clock.bomb === "planted") return Math.max(0, phases.findIndex((phase) => phase.id === "plant"));
+  if (clock.phase !== "live" || !Number.isFinite(clock.endsIn)) return -1;
+  const remaining = Math.max(0, clock.endsIn - Math.max(0, now - Number(clock.at || now)) / 1000);
+  const elapsed = ROUND_SECONDS - remaining;
+  const index = phases.findIndex((phase) => elapsed >= phase.window[0] && elapsed < phase.window[1]);
+  return index >= 0 ? index : phases.length - 1;
+}
+
 export function chooseLivePlan(session, report, gsi) {
   const side = normalizedSide(gsi?.player?.team) || session.side || "T";
   const roundNumber = Number(gsi?.map?.round || 0) + 1;
@@ -129,6 +143,19 @@ export function reconcileLiveSession(inputSession, report, gsi, now = Date.now()
       : "Normal oyuncu GSI modunda takım konumları bulunmayabilir; round sonucu ve yerel oyuncu sinyali kullanılıyor.",
   };
 
+  // Yan ekran, faz zamanlayıcısını bu paket anından ileri doğru hesaplar.
+  const endsIn = Number(gsi?.round?.phaseEndsIn);
+  session.clock = {
+    phase: String(gsi?.round?.phase || ""),
+    endsIn: Number.isFinite(endsIn) ? endsIn : null,
+    bomb: String(gsi?.round?.bomb || gsi?.bomb?.state || ""),
+    at: Number(gsi?.lastPacketTime) || now,
+  };
+  const position = gsi?.player?.position;
+  session.self = position && Number.isFinite(Number(position.x)) && (Number(position.x) !== 0 || Number(position.y) !== 0)
+    ? { x: Math.round(Number(position.x)), y: Math.round(Number(position.y)), z: Math.round(Number(position.z || 0)), alive: Number(gsi?.player?.health ?? 100) > 0 }
+    : null;
+
   const roundNumber = Number(gsi?.map?.round || 0) + 1;
   const roundWinner = normalizedSide(gsi?.round?.winTeam);
   if (roundWinner && session.currentPlan) {
@@ -189,13 +216,14 @@ export function applyLiveFeedback(inputSession, report, feedback = {}, now = Dat
   return session;
 }
 
-export function reconcileActiveSquadSessions(store, gsi, now = Date.now()) {
+export function reconcileActiveSquadSessions(store, gsi, now = Date.now(), onUpdate = null) {
   const sessions = store.listLiveSessions();
   const squads = store.listSquads();
   for (const [squadId, session] of Object.entries(sessions)) {
     if (!session?.active) continue;
     const squad = squads.find((item) => item.id === squadId);
     if (!squad?.report) continue;
-    store.saveLiveSession(squadId, reconcileLiveSession(session, squad.report, gsi, now));
+    const next = store.saveLiveSession(squadId, reconcileLiveSession(session, squad.report, gsi, now));
+    if (onUpdate) onUpdate(squad, next);
   }
 }

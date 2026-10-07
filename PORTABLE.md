@@ -18,6 +18,22 @@ Model yalnızca “Koçtan tavsiye al” düğmesine basıldığında ayrı bir 
 
 Önerilen model yaklaşık 1.28 GB'tır: `ggml-org/Qwen3-1.7B-GGUF` deposundaki `Qwen3-1.7B-Q4_K_M.gguf`. İndirme betiği resmî llama.cpp Windows x64 CPU, CUDA 12.4 ve CUDA çalışma DLL paketlerini GitHub'ın yayımladığı SHA-256 özetleriyle doğrular.
 
+## FACEIT maç geçmişi ve analiz
+
+**Son Maçlarım → FACEIT Bağlantısı** bölümünde FACEIT kullanıcı adı ve kendi Developer Portal uygulamanızdaki **Server side Data API key** kaydedilir. Son 20 tamamlanan CS2 maçı alınır; yeni maçlar beş dakikada bir taranır. Önceki kayıtlar korunur ve Steam maçlarıyla gerçek maç tarihine göre aynı listede gösterilir. Çok haritalı serilerde her harita ayrı karttır.
+
+Anahtar almak için [Developer Portal](https://developers.faceit.com/) hesabına giriş yapın, geliştirici kaydını tamamlayın, **App Studio** içinde bir uygulama oluşturun (ör. TRACER) ve uygulama ayrıntılarındaki **API Keys** panelini açın. Kendi bilgisayarınızdaki kişisel kurulumda anahtar yalnız yerel servise kaydedilir; geliştirici anahtarını dağıtılan uygulama paketine gömmeyin. Anahtar oluşturmak/değiştirmek için uygulamada **owner** veya **admin** yetkisi gerekir; **watcher** yalnız okuyabilir. [Resmî uygulama rehberi](https://docs.faceit.com/getting-started/Guides/build-faceit-apps/) şirket kurma şartı belirtmez. **Data API key oluşturma işlemi Downloads API başvurusundan ayrıdır.** Bağlantı ekranındaki açılır rehberde adımlar, örnek açıklama ve resmî kaynaklar bulunur.
+
+Otomatik demo indirmek için FACEIT tarafından **Downloads API erişimi verilmiş ayrı token** gerekir. Data API key tek başına bu izni sağlamaz. Token bağlantı ekranındaki isteğe bağlı alana girilir. Ardından mevcut **Sıraya Ekle & Analiz Et** düğmesi, otomatik son maç ayarı, gelişim raporları ve demo saklama kotası FACEIT için de kullanılır.
+
+Downloads API erişimi için [başvuru formunu](https://fce.gg/downloads-api-application) kullanın. [Resmî rehber](https://docs.faceit.com/getting-started/Guides/download-api/) beklenen yanıt süresini **30 gün** olarak belirtir; onay garantisi vermez. Başvuru beklenirken Downloads alanı boş bırakılabilir. Data API anahtarı da yoksa FACEIT geçmişi otomatik alınamaz; FACEIT’ten indirilen demo yine genel demo yükleme alanında analiz edilebilir. Genel yüklemede `.dem.gz` arşivinden önce `.dem` dosyasını çıkarın.
+
+Downloads izni yoksa karttaki **Maç Odası · Demo İndir** bağlantısını açıp FACEIT’ten demoyu indirin. **Demo Yükle ve Analiz Et** ile `.dem` veya `.dem.gz` dosyasını seçin. Aynı yerel analiz motoru çalışır; analiz orijinal FACEIT maç kartına ve tarihine kaydedilir. Oyuncu SteamID’si ve bilinen harita/kadro uyuşmazsa yükleme reddedilir. Steam oturumu FACEIT analizi için zorunlu değildir.
+
+Bağlantı bilgileri `%LOCALAPPDATA%\TRACER\data\faceit_config.json`, maç özeti önbelleği `faceit_matches.json` içinde tutulur. Anahtarlar tarayıcıya geri gönderilmez ve dağıtım paketlerine dahil edilmez. Boş anahtar alanları mevcut kaydı korur; **Bağlantıyı kaldır** anahtarları siler, geçmişi korur.
+
+Resmî kaynaklar: [Data API](https://docs.faceit.com/docs/data-api/), [Downloads API erişimi](https://docs.faceit.com/getting-started/Guides/download-api/).
+
 ## Discord takım karnesi
 
 Bildirimler düğmesinden **Depolama ve Otomasyon → Discord Maç Raporlayıcısı** açılır. Önerilen kurulum webhook modudur:

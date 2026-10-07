@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { createWriteStream, existsSync, statSync } from "node:fs";
+import { createWriteStream, existsSync, readdirSync, statSync } from "node:fs";
 import { progressMatchDate } from "../shared/match_dates.mjs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
@@ -21,6 +21,11 @@ import {
 import { SquadStore } from "./squad/store.mjs";
 import { buildSquadEvidence } from "./squad/analytics.mjs";
 import { buildSquadReport } from "./squad/planner.mjs";
+import { attachTSideReports } from "./tside.mjs";
+import { SquadDiscordLive } from "./squad/discord_live.mjs";
+import { buildTacticalMap } from "./squad/tactics.mjs";
+import { applyAssignments, buildStrategies } from "./squad/strats.mjs";
+import { STRAT_IMAGE_NAME, buildStrategyImageModel, buildStrategyMessage, renderStrategyPng } from "./squad/strat_render.mjs";
 import { applyLiveFeedback, reconcileActiveSquadSessions, reconcileLiveSession, startLiveSession } from "./squad/live.mjs";
 import {
   findPartyDiscoveries,
@@ -54,7 +59,11 @@ import {
   setGamePerformanceGuard,
   startAutoScanScheduler,
   steamEvents,
+  faceitClient,
+  setSteamCookieRenewer,
 } from "./steam_downloader.mjs";
+import { SteamQrLogin, refreshSteamWebCookies } from "./steam_qr_login.mjs";
+import { protectSecret, unprotectSecret } from "./secret_store.mjs";
 
 const HOST = "127.0.0.1";
 const configuredPort = Number.parseInt(process.env.TRACER_COMPANION_PORT || "43119", 10);
@@ -69,16 +78,58 @@ const PROGRESS_PATH = join(DATA_DIR, "progress.json");
 const squadStore = new SquadStore(DATA_DIR);
 const matchAutomationStore = new MatchAutomationStore(DATA_DIR);
 const discordReporter = new DiscordReporter(DATA_DIR);
-const MODEL_PATH = process.env.TRACER_MODEL_PATH || join(ROOT, "model", "coach.gguf");
+const squadDiscord = new SquadDiscordLive(DATA_DIR, discordReporter);
+
+// QR ile bağlanan Steam hesabının çerezleri, Windows DPAPI ile korunan yenileme
+// anahtarından otomatik tazelenir; kullanıcı çerez kopyalamakla uğraşmaz.
+setSteamCookieRenewer(async () => {
+  const session = getSteamSession();
+  const refreshToken = await unprotectSecret(session.refreshTokenProtected);
+  const cookies = await refreshSteamWebCookies(refreshToken);
+  if (!cookies.steamLoginSecure) throw new Error("Steam yeni web oturumu vermedi.");
+  saveSteamSession({ ...cookies, refreshTokenProtected: session.refreshTokenProtected, loginMethod: "qr" });
+});
+
+async function steamPersonaName(steamId) {
+  for (const match of getRecentMatches()) {
+    const report = (match.fullAnalysis?.reports || []).find((item) => String(item?.player?.steamid) === steamId);
+    if (report?.player?.name) return String(report.player.name);
+  }
+  try {
+    const response = await fetch(`https://steamcommunity.com/profiles/${steamId}/?xml=1`, { signal: AbortSignal.timeout(5_000) });
+    const xml = await response.text();
+    const name = xml.match(/<steamID><!\[CDATA\[([\s\S]*?)\]\]><\/steamID>/)?.[1];
+    if (name) return name.trim();
+  } catch {
+    // Profil adı alınamazsa giriş adı kullanılır.
+  }
+  return "";
+}
+
+const steamQrLogin = new SteamQrLogin({
+  async onAuthenticated({ steamLoginSecure, sessionid, steamId, accountName, refreshToken }) {
+    const refreshTokenProtected = await protectSecret(refreshToken);
+    saveSteamSession({ steamLoginSecure, sessionid, refreshTokenProtected, loginMethod: "qr", accountName, autoScanEnabled: true });
+    // Analizlerde "kendini seç" adımı, bağlanan Steam hesabıyla otomatik geçilir.
+    const name = (await steamPersonaName(steamId)) || accountName || "Ben";
+    await updateProgressStore((store) => (store.profile?.steamid && store.profile.steamid !== steamId ? store : { ...store, profile: { steamid: steamId, name } }));
+    void scanSteamGcpdMatches().catch(() => {});
+  },
+});
+// Masaüstü sürümünde büyük yapay zekâ dosyaları güncellemelerden bağımsız olarak
+// kullanıcı veri klasöründe durur; taşınabilir sürüm kendi klasörünü kullanır.
+const AI_ROOT = process.env.TRACER_AI_DIR || ROOT;
+const IS_DESKTOP = process.env.TRACER_DESKTOP === "1";
+const MODEL_PATH = process.env.TRACER_MODEL_PATH || join(AI_ROOT, "model", "coach.gguf");
 const SQUAD_MINIMUM_MATCHES = 3;
 const CPU_LLAMA_SERVER_PATH = process.env.TRACER_LLAMA_SERVER || [
-  join(ROOT, "runtime", "llama", "llama-server.exe"),
-  join(ROOT, "runtime", "llama", "llama-server"),
-].find(existsSync) || join(ROOT, "runtime", "llama", "llama-server.exe");
+  join(AI_ROOT, "runtime", "llama", "llama-server.exe"),
+  join(AI_ROOT, "runtime", "llama", "llama-server"),
+].find(existsSync) || join(AI_ROOT, "runtime", "llama", "llama-server.exe");
 const CUDA_LLAMA_SERVER_PATH = process.env.TRACER_LLAMA_CUDA_SERVER || [
-  join(ROOT, "runtime", "llama-cuda", "llama-server.exe"),
-  join(ROOT, "runtime", "llama-cuda", "llama-server"),
-].find(existsSync) || join(ROOT, "runtime", "llama-cuda", "llama-server.exe");
+  join(AI_ROOT, "runtime", "llama-cuda", "llama-server.exe"),
+  join(AI_ROOT, "runtime", "llama-cuda", "llama-server"),
+].find(existsSync) || join(AI_ROOT, "runtime", "llama-cuda", "llama-server.exe");
 const ALLOWED_ORIGINS = new Set([
   "http://localhost:3000",
   "http://127.0.0.1:3000",
@@ -337,6 +388,26 @@ function sendJson(response, status, payload, origin = "") {
   response.end(JSON.stringify(payload));
 }
 
+// T tarafı raporu yanıt anında üretilir; kalıcı maç kaydına yazılmaz, böylece
+// eski analizler de yeniden parse edilmeden aynı rapora kavuşur.
+function withTSideReports(analysis, mapName = "") {
+  if (!analysis || !Array.isArray(analysis.reports)) return analysis;
+  const copy = { ...analysis, reports: analysis.reports.map((report) => ({ ...report })) };
+  return attachTSideReports(copy, mapName || analysis.header?.map_name || "");
+}
+
+// Arayüz yalnız kimlik ve takım listesini kullanır; zaman çizelgesi ve oyuncu
+// raporları sunucuda kalır, yanıt boyutu küçük tutulur.
+function squadMatchForClient(match) {
+  if (!match || typeof match !== "object") return match;
+  const { timeline, ...rest } = match;
+  return {
+    ...rest,
+    hasTimeline: Boolean(timeline?.rounds?.length),
+    teams: (match.teams || []).map((team) => ({ ...team, players: (team.players || []).map(({ report, ...player }) => ({ ...player, hasReport: Boolean(report) })) })),
+  };
+}
+
 function resolveSquadOwnerSteamId(body = {}) {
   return normalizeSteamId(body?.ownerSteamId) || normalizeSteamId(getSteamSession().steamId);
 }
@@ -494,7 +565,67 @@ function lightweightCoachStatus() {
 }
 
 function coachStatusForCurrentLoad() {
-  return getGamePerformanceStatus().active ? lightweightCoachStatus() : coachStatus();
+  const status = getGamePerformanceStatus().active ? lightweightCoachStatus() : coachStatus();
+  return { ...status, desktop: IS_DESKTOP, installer: aiInstallState() };
+}
+
+// Yapay zekâ paketi (Qwen3 modeli + llama.cpp CPU/CUDA) resmî kaynaklardan bir kez
+// indirilir. Masaüstü kurulumu küçük kalır; dosyalar güncellemelerde korunur.
+const AI_INSTALL_SCRIPT = join(ROOT, "launcher", "download-embedded-ai.ps1");
+const AI_MODEL_BYTES = 1_282_000_000;
+let aiInstall = { running: false, message: "", error: "", finishedAt: 0, startedAt: 0 };
+let aiInstallProcess = null;
+
+function aiModelDownloadPercent() {
+  try {
+    const dirs = readdirSync(tmpdir()).filter((name) => name.startsWith("tracer-ai-"));
+    let bytes = 0;
+    for (const dir of dirs) {
+      const file = join(tmpdir(), dir, "coach.gguf");
+      if (existsSync(file)) bytes = Math.max(bytes, statSync(file).size);
+    }
+    return bytes ? Math.min(99, Math.round((bytes / AI_MODEL_BYTES) * 100)) : null;
+  } catch {
+    return null;
+  }
+}
+
+function aiInstallState() {
+  const modelPercent = aiInstall.running && /model/i.test(aiInstall.message) ? aiModelDownloadPercent() : null;
+  return { ...aiInstall, available: existsSync(AI_INSTALL_SCRIPT), targetDir: AI_ROOT, modelPercent };
+}
+
+function startAiInstall() {
+  if (aiInstall.running) return aiInstallState();
+  if (!existsSync(AI_INSTALL_SCRIPT)) throw new Error("Yapay zekâ kurulum betiği bu pakette yok.");
+  aiInstall = { running: true, message: "llama.cpp motoru hazırlanıyor…", error: "", finishedAt: 0, startedAt: Date.now() };
+  const command = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; & '${AI_INSTALL_SCRIPT.replace(/'/g, "''")}' -TargetRoot '${AI_ROOT.replace(/'/g, "''")}'`;
+  aiInstallProcess = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { windowsHide: true });
+  let errorText = "";
+  const onLine = (chunk) => {
+    const lines = String(chunk).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const last = lines.at(-1);
+    if (!last) return;
+    if (/model/i.test(last)) aiInstall.message = "Koç modeli indiriliyor (~1,28 GB)…";
+    else if (/CUDA 12\.4 DLL/i.test(last)) aiInstall.message = "NVIDIA CUDA dosyaları indiriliyor…";
+    else if (/CUDA motoru/i.test(last)) aiInstall.message = "GPU (CUDA) motoru indiriliyor…";
+    else if (/CPU motoru/i.test(last)) aiInstall.message = "CPU motoru indiriliyor…";
+    else if (/hazır/i.test(last)) aiInstall.message = "Yerel koç hazır.";
+  };
+  aiInstallProcess.stdout.on("data", onLine);
+  aiInstallProcess.stderr.on("data", (chunk) => { errorText = `${errorText}${chunk}`.slice(-1500); });
+  aiInstallProcess.on("exit", (code) => {
+    aiInstallProcess = null;
+    aiInstall = {
+      ...aiInstall,
+      running: false,
+      finishedAt: Date.now(),
+      message: code === 0 ? "Yerel koç indirildi ve hazır." : aiInstall.message,
+      error: code === 0 ? "" : (errorText.split(/\r?\n/).find((line) => line.trim() && !/^At line|^\+|CategoryInfo|FullyQualified/.test(line.trim())) || `Kurulum başarısız (kod ${code}).`).trim().slice(0, 300),
+    };
+    recordLog(code === 0 ? "info" : "warn", `[COACH] Yapay zekâ paketi kurulumu ${code === 0 ? "tamamlandı" : "başarısız"}.`);
+  });
+  return aiInstallState();
 }
 
 async function readJsonBody(request, limit = MAX_COACH_BODY_BYTES) {
@@ -813,7 +944,9 @@ async function drainMatchDownloadQueue() {
         return;
       }
       queued.attempts += 1;
-      if (queued.attempts < 3) {
+      if (result.retryable === false) {
+        matchAutomationStore.update(queued.match.id, { status: "failed", message: result.message, error: result.message, read: false });
+      } else if (queued.attempts < 3) {
         matchAutomationStore.update(queued.match.id, {
           status: "waiting",
           message: `İndirme başarısız; ${queued.attempts + 1}. deneme bir dakika içinde yapılacak.`,
@@ -906,8 +1039,14 @@ function resumePendingMatchDownloads() {
 steamEvents.on("matches-discovered", (matches) => {
   void handleDiscoveredMatches(matches).catch((error) => console.warn("[BİLDİRİM] Yeni maç işlenemedi:", error.message));
 });
-steamEvents.on("scan-complete", (matches) => {
-  void reconcileLatestAutomaticMatch(matches).catch((error) => console.warn("[BİLDİRİM] Otomatik son maç telafisi başarısız:", error.message));
+steamEvents.on("scan-complete", () => {
+  void reconcileLatestAutomaticMatch(getScannedMatches()).catch((error) => console.warn("[BİLDİRİM] Otomatik son maç telafisi başarısız:", error.message));
+});
+faceitClient.on("matches-discovered", (matches) => {
+  void handleDiscoveredMatches(matches).catch((error) => console.warn("[FACEIT] Yeni maç işlenemedi:", error.message));
+});
+faceitClient.on("scan-complete", () => {
+  void reconcileLatestAutomaticMatch().catch((error) => console.warn("[FACEIT] Otomatik analiz:", error.message));
 });
 steamEvents.on("download-status", (event) => {
   void handleMatchDownloadStatus(event).catch((error) => console.warn("[BİLDİRİM] Durum güncellenemedi:", error.message));
@@ -1148,6 +1287,14 @@ const server = createServer(async (request, response) => {
     }, 100);
     return;
   }
+  if (request.method === "POST" && request.url === "/coach/install") {
+    try {
+      sendJson(response, 200, { ok: true, installer: startAiInstall() }, origin);
+    } catch (error) {
+      sendJson(response, 422, { error: error instanceof Error ? error.message : String(error) }, origin);
+    }
+    return;
+  }
   if (request.method === "GET" && request.url === "/coach/status") {
     sendJson(response, 200, coachStatusForCurrentLoad(), origin);
     return;
@@ -1234,6 +1381,12 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === "GET" && request.url?.startsWith("/update/check")) {
+    // Masaüstü sürümünü Velopack günceller; eski yama sistemi devreye girmez.
+    if (IS_DESKTOP) {
+      const local = getLocalVersionInfo();
+      sendJson(response, 200, { desktop: true, hasUpdate: false, currentVersion: local.version, latestVersion: local.version, configured: true }, origin);
+      return;
+    }
     try {
       const urlObj = new URL(request.url, `http://${HOST}:${PORT}`);
       const repoParam = urlObj.searchParams.get("repo") || undefined;
@@ -1257,6 +1410,10 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === "POST" && request.url === "/update/apply") {
+    if (IS_DESKTOP) {
+      sendJson(response, 409, { error: "Masaüstü sürümü kendi güncelleyicisini kullanır." }, origin);
+      return;
+    }
     if (pauseHeavyOperation(response, origin, "güncelleme indirme ve kurma işlemi")) return;
     try {
       const body = await readJsonBody(request, 64 * 1024);
@@ -1381,7 +1538,7 @@ const server = createServer(async (request, response) => {
           }, 20_000);
         }
         previousGamePerformanceActive = gamePerformance.active;
-        reconcileActiveSquadSessions(squadStore, getLiveState());
+        reconcileActiveSquadSessions(squadStore, getLiveState(), Date.now(), (squad, session) => squadDiscord.notify(squad, session));
         sendJson(response, 200, { ok: true }, origin);
       } catch {
         sendJson(response, 400, { error: "Geçersiz GSI JSON paketi." }, origin);
@@ -1539,7 +1696,7 @@ const server = createServer(async (request, response) => {
     }
     const scannedMatch = getScannedMatches().find((item) => item.id === notification.matchId);
     if (!scannedMatch?.replayUrl) {
-      sendJson(response, 409, { error: "Replay henüz Steam geçmişinde hazır değil. Bir sonraki taramada tekrar deneyin." }, origin);
+      sendJson(response, 409, { error: scannedMatch?.source === "faceit" ? "FACEIT otomatik indirmesi hazır değil. Son Maçlarım’daki Demo Yükle seçeneğini kullan." : "Replay henüz Steam geçmişinde hazır değil. Bir sonraki taramada tekrar deneyin." }, origin);
       return;
     }
     matchAutomationStore.update(notification.matchId, {
@@ -1552,7 +1709,96 @@ const server = createServer(async (request, response) => {
     return;
   }
 
+  if (request.method === "GET" && request.url === "/faceit/status") {
+    sendJson(response, 200, { ok: true, ...faceitClient.status() }, origin);
+    return;
+  }
+  if (request.method === "POST" && request.url === "/faceit/session") {
+    try {
+      const body = await readJsonBody(request, 16 * 1024);
+      const status = faceitClient.save(body);
+      void faceitClient.scan();
+      sendJson(response, 200, { ok: true, ...status }, origin);
+    } catch (error) { sendJson(response, 400, { error: error.message }, origin); }
+    return;
+  }
+  if (request.method === "DELETE" && request.url === "/faceit/session") {
+    sendJson(response, 200, { ok: true, ...faceitClient.disconnect() }, origin);
+    return;
+  }
+  if (request.method === "POST" && request.url === "/faceit/scan") {
+    void faceitClient.scan();
+    sendJson(response, 202, { ok: true, ...faceitClient.status() }, origin);
+    return;
+  }
+  const faceitUpload = request.url?.match(/^\/faceit\/matches\/(faceit_\d-[a-f0-9-]{36}_\d+)\/demo$/i);
+  if (request.method === "POST" && faceitUpload) {
+    if (historyMaintenanceResponse(response, origin)) return;
+    if (pauseHeavyOperation(response, origin, "FACEIT demo analizi")) return;
+    const match = faceitClient.getMatches().find((m) => m.id === faceitUpload[1]);
+    if (!match) { sendJson(response, 404, { error: "FACEIT maçı bulunamadı." }, origin); return; }
+    if (autoDownloadWorkerRunning || autoDownloadQueue.length) {
+      sendJson(response, 409, { error: "İndirme sırası tamamlandıktan sonra demoyu yükle." }, origin); return;
+    }
+    let name = String(request.headers["x-file-name"] || "");
+    try { name = decodeURIComponent(name); } catch { /* invalid name is rejected below */ }
+    if (!/\.dem(?:\.gz)?$/i.test(name)) { sendJson(response, 400, { error: "FACEIT için .dem veya .dem.gz dosyası seç." }, origin); return; }
+    if (Number(request.headers["content-length"]) > MAX_DEMO_BYTES) { sendJson(response, 413, { error: "Demo 800 MB sınırını aşıyor." }, origin); return; }
+    const uploadDir = join(DATA_DIR, "faceit_uploads");
+    const uploadPath = join(uploadDir, `${randomUUID()}.dem${name.toLowerCase().endsWith(".gz") ? ".gz" : ""}`);
+    autoDownloadWorkerRunning = true;
+    autoDownloadActiveMatchId = match.id;
+    matchDownloadActiveStartedAt = Date.now();
+    matchDownloadQueueRevision++;
+    matchAutomationStore.ensure(match, { status: "downloading", message: "FACEIT demosu yükleniyor." });
+    let uploadStatus = 200;
+    let uploadResult;
+    try {
+      await mkdir(uploadDir, { recursive: true });
+      let bytes = 0;
+      const limiter = new Transform({ transform(chunk, _encoding, done) {
+        bytes += chunk.length;
+        done(bytes > MAX_DEMO_BYTES ? new Error("Demo 800 MB sınırını aşıyor.") : null, chunk);
+      } });
+      await pipeline(request, limiter, createWriteStream(uploadPath, { flags: "wx" }));
+      const result = await downloadSingleMatch(match.id, "", match, { uploadedPath: uploadPath });
+      if (!result.ok) throw new Error(result.message);
+      uploadResult = { ok: true, match: matchSummaryForClient(result.match), analysis: result.match.fullAnalysis };
+    } catch (error) {
+      matchAutomationStore.update(match.id, { status: "failed", message: error.message, error: error.message, read: false });
+      uploadStatus = 422;
+      uploadResult = { error: error.message };
+    } finally {
+      await rm(uploadPath, { force: true }).catch(() => {});
+      autoDownloadWorkerRunning = false;
+      autoDownloadActiveMatchId = null;
+      matchDownloadActiveStartedAt = 0;
+      matchDownloadQueueRevision++;
+      void drainMatchDownloadQueue();
+    }
+    sendJson(response, uploadStatus, uploadResult, origin);
+    return;
+  }
+
   // --- Steam GCPD Replay Otomatik Tarayıcı, İndirici & Analiz Uç Noktaları ---
+  if (request.url === "/steam/qr" || request.url === "/steam/qr/start" || request.url === "/steam/qr/cancel") {
+    if (request.method === "POST" && request.url === "/steam/qr/start") {
+      sendJson(response, 200, { ok: true, qr: await steamQrLogin.start() }, origin);
+      return;
+    }
+    if (request.method === "POST" && request.url === "/steam/qr/cancel") {
+      steamQrLogin.cancel();
+      sendJson(response, 200, { ok: true, qr: steamQrLogin.state() }, origin);
+      return;
+    }
+    if (request.method === "GET" && request.url === "/steam/qr") {
+      sendJson(response, 200, { ok: true, qr: steamQrLogin.state() }, origin);
+      return;
+    }
+    sendJson(response, 405, { error: "Desteklenmeyen Steam QR işlemi." }, origin);
+    return;
+  }
+
   if (request.method === "GET" && request.url === "/steam/status") {
     const session = getSteamSession();
     const connection = getSteamConnectionHealth(session);
@@ -1565,6 +1811,10 @@ const server = createServer(async (request, response) => {
       scan: getSteamScanState(),
       session: {
         steamLoginSecureMasked: session.steamLoginSecure ? `${session.steamLoginSecure.substring(0, 8)}...` : "",
+        loginMethod: session.loginMethod || (session.steamLoginSecure ? "cookie" : ""),
+        autoRenew: Boolean(session.refreshTokenProtected),
+        accountName: session.accountName || "",
+        steamId: session.steamId || "",
         sessionid: session.sessionid || "",
         lastSyncTime: session.lastSyncTime || 0,
         lastScanTime: session.lastScanTime || 0,
@@ -1734,6 +1984,7 @@ const server = createServer(async (request, response) => {
       demoStorage: getDemoStorageState(),
       demoRetentionCount: automationSettings.demoRetentionCount,
       historyStorage: getRecentMatchesStorageState(),
+      faceit: faceitClient.status(),
       session: {
         sessionid: session.sessionid || "",
         lastSyncTime: session.lastSyncTime || 0,
@@ -1748,7 +1999,7 @@ const server = createServer(async (request, response) => {
   // --- Değişken Oyunculu Takım Koçu Arşivi ---
   if (request.method === "GET" && request.url === "/squads/matches") {
     const imported = squadStore.ingestMatches(getRecentMatches(), getScannedMatches());
-    sendJson(response, 200, { ok: true, imported: imported.imported, matches: imported.matches }, origin);
+    sendJson(response, 200, { ok: true, imported: imported.imported, matches: imported.matches.map(squadMatchForClient) }, origin);
     return;
   }
 
@@ -1759,7 +2010,7 @@ const server = createServer(async (request, response) => {
 
   if (request.method === "POST" && request.url === "/squads/ingest") {
     const imported = squadStore.ingestMatches(getRecentMatches(), getScannedMatches());
-    sendJson(response, 200, imported, origin);
+    sendJson(response, 200, { ok: true, imported: imported.imported, skipped: imported.skipped, matches: imported.matches.map(squadMatchForClient) }, origin);
     return;
   }
 
@@ -1798,7 +2049,7 @@ const server = createServer(async (request, response) => {
           requiresLogin: Boolean(scan?.requiresLogin),
           message: String(scan?.message || ""),
         },
-        candidates,
+        candidates: candidates.map(squadMatchForClient),
         availableMatches,
         allAvailableMatches,
         coverage,
@@ -1844,7 +2095,7 @@ const server = createServer(async (request, response) => {
         requested: requestedIds.size,
         downloaded,
         failed,
-        candidates,
+        candidates: candidates.map(squadMatchForClient),
         coverage,
         eligible: coverage.length > 0 && coverage.every((item) => item.eligible),
       }, origin);
@@ -1869,7 +2120,7 @@ const server = createServer(async (request, response) => {
         ownerSteamId,
         seedMatch,
         teams: seedMatch?.teams || [],
-        candidates,
+        candidates: candidates.map(squadMatchForClient),
         coverage,
         eligible: coverage.length > 0 && coverage.every((item) => item.eligible),
         minimumMatches: SQUAD_MINIMUM_MATCHES,
@@ -1910,7 +2161,7 @@ const server = createServer(async (request, response) => {
         ? squadStore.listMatches().filter((match) => selectedIds.has(match.id))
         : squadStore.listMatches();
       const ownerSteamId = resolveSquadOwnerSteamId(body);
-      const report = buildSquadReport(sourceMatches, body?.roster, body?.map, { ownerSteamId });
+      const report = buildSquadReport(sourceMatches, body?.roster, body?.map, { ownerSteamId, mapMatches: squadStore.listMatches() });
       const squad = squadStore.saveSquad({
         roster: body?.roster,
         map: body?.map,
@@ -1929,6 +2180,84 @@ const server = createServer(async (request, response) => {
     return;
   }
 
+  // Takım planını Discord kanalına canlı yayınlama: aç/kapa ve planı yeniden gönder.
+  // T taktiği önerileri: liste, önizleme görseli ve onaylanınca Discord'a gönderim.
+  const squadStratMatch = request.url?.match(/^\/squads\/([^/]+)\/strats(?:\/(preview|send))?$/);
+  if (squadStratMatch) {
+    try {
+      const squadId = decodeURIComponent(squadStratMatch[1]);
+      const squad = squadStore.getSquad(squadId);
+      if (!squad) {
+        sendJson(response, 404, { error: "Takım raporu bulunamadı." }, origin);
+        return;
+      }
+      const matches = squadStore.listMatches();
+      const tactical = buildTacticalMap(matches, squad.map, { ownerSteamId: squad.ownerSteamId, roster: squad.roster });
+      const strategies = buildStrategies({ matches, roster: squad.roster, map: squad.map, tactical, ownerSteamId: squad.ownerSteamId });
+      const mapLabel = squad.report?.mapLabel || squad.map;
+      if (request.method === "GET" && !squadStratMatch[2]) {
+        sendJson(response, 200, { ok: true, map: squad.map, mapLabel, roster: squad.roster, strategies, discordReady: discordReporter.isReady() }, origin);
+        return;
+      }
+      if (request.method === "POST") {
+        const body = await readJsonBody(request, 32 * 1024);
+        const base = strategies.find((item) => item.id === String(body?.strategyId || ""));
+        if (!base) {
+          sendJson(response, 404, { error: "Strateji bulunamadı; öneriler yenilenmiş olabilir." }, origin);
+          return;
+        }
+        const strategy = applyAssignments(base, body?.assignments || {});
+        const image = await renderStrategyPng(buildStrategyImageModel(strategy, { map: squad.map, mapLabel }), DATA_DIR);
+        if (squadStratMatch[2] === "preview") {
+          sendJson(response, 200, { ok: true, image: `data:image/png;base64,${image.toString("base64")}` }, origin);
+          return;
+        }
+        if (squadStratMatch[2] === "send") {
+          await discordReporter.sendLiveMessage(buildStrategyMessage(strategy, { mapLabel }), { image, imageName: STRAT_IMAGE_NAME });
+          sendJson(response, 200, { ok: true, sentAt: Date.now() }, origin);
+          return;
+        }
+      }
+      sendJson(response, 405, { error: "Desteklenmeyen taktik işlemi." }, origin);
+    } catch (err) {
+      sendJson(response, 422, { error: err instanceof Error ? err.message : String(err) }, origin);
+    }
+    return;
+  }
+
+  const squadDiscordMatch = request.url?.match(/^\/squads\/([^/]+)\/discord(?:\/(plan))?$/);
+  if (squadDiscordMatch) {
+    try {
+      const squadId = decodeURIComponent(squadDiscordMatch[1]);
+      const squad = squadStore.getSquad(squadId);
+      if (!squad) {
+        sendJson(response, 404, { error: "Takım raporu bulunamadı." }, origin);
+        return;
+      }
+      if (request.method === "GET" && !squadDiscordMatch[2]) {
+        sendJson(response, 200, { ok: true, discord: squadDiscord.status(squadId) }, origin);
+        return;
+      }
+      if (request.method === "POST" && !squadDiscordMatch[2]) {
+        const body = await readJsonBody(request, 16 * 1024);
+        const discord = await squadDiscord.setEnabled(squad, body?.enabled === true);
+        const session = squadStore.getLiveSession(squadId);
+        if (session) squadDiscord.notify(squad, session);
+        sendJson(response, 200, { ok: true, discord }, origin);
+        return;
+      }
+      if (request.method === "POST" && squadDiscordMatch[2] === "plan") {
+        const discord = await squadDiscord.publishPlan(squad);
+        sendJson(response, 200, { ok: true, discord }, origin);
+        return;
+      }
+      sendJson(response, 405, { error: "Desteklenmeyen Discord işlemi." }, origin);
+    } catch (err) {
+      sendJson(response, 422, { error: err instanceof Error ? err.message : String(err), discord: squadDiscord.status(decodeURIComponent(squadDiscordMatch[1])) }, origin);
+    }
+    return;
+  }
+
   const squadLiveMatch = request.url?.match(/^\/squads\/([^/]+)\/live(?:\/(start|feedback|stop))?$/);
   if (squadLiveMatch) {
     try {
@@ -1942,7 +2271,8 @@ const server = createServer(async (request, response) => {
       if (request.method === "POST" && action === "start") {
         const session = reconcileLiveSession(startLiveSession(squad), squad.report, getLiveState());
         squadStore.saveLiveSession(squadId, session);
-        sendJson(response, 200, { ok: true, session, squad }, origin);
+        squadDiscord.notify(squad, session);
+        sendJson(response, 200, { ok: true, session, squad, discord: squadDiscord.status(squadId) }, origin);
         return;
       }
       if (request.method === "POST" && action === "feedback") {
@@ -1951,7 +2281,8 @@ const server = createServer(async (request, response) => {
         const session = applyLiveFeedback(current, squad.report, body);
         squadStore.saveLiveSession(squadId, session);
         if (body?.notes !== undefined) squadStore.updateNotes(squadId, body.notes);
-        sendJson(response, 200, { ok: true, session }, origin);
+        squadDiscord.notify(squad, session);
+        sendJson(response, 200, { ok: true, session, discord: squadDiscord.status(squadId) }, origin);
         return;
       }
       if (request.method === "POST" && action === "stop") {
@@ -1969,7 +2300,8 @@ const server = createServer(async (request, response) => {
         }
         const session = reconcileLiveSession(current, squad.report, getLiveState());
         squadStore.saveLiveSession(squadId, session);
-        sendJson(response, 200, { ok: true, session, squad }, origin);
+        squadDiscord.notify(squad, session);
+        sendJson(response, 200, { ok: true, session, squad, discord: squadDiscord.status(squadId) }, origin);
         return;
       }
       sendJson(response, 405, { error: "Desteklenmeyen canlı takım işlemi." }, origin);
@@ -2010,7 +2342,8 @@ const server = createServer(async (request, response) => {
             found.id,
             found.timestamp || null,
             found.formattedDate || null,
-            found.map || null
+            found.map || null,
+            { matchMeta: found }
           );
           reanalyzed = true;
         } catch (error) {
@@ -2024,7 +2357,7 @@ const server = createServer(async (request, response) => {
       sendJson(response, 200, {
         ok: true,
         match: matchSummaryForClient(found),
-        analysis: found.fullAnalysis,
+        analysis: withTSideReports(found.fullAnalysis, found.map),
         reanalyzed,
         needsReanalysis,
         reanalysisError: reanalysisError || undefined,
@@ -2122,7 +2455,7 @@ const server = createServer(async (request, response) => {
     console.log(`[PARSER] Demo parse ediliyor (worker thread, Valve CS2 Native Engine)... ${safeName}`);
     const result = await analyzeDemoInWorker(tempPath);
     console.log(`[PARSER] Analiz tamamlandı! (${result.players?.length || 0} oyuncu tespit edildi, harita: ${result.header?.map_name || "N/A"})`);
-    sendJson(response, 200, result, origin);
+    sendJson(response, 200, withTSideReports(result), origin);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`[PARSER] Demo analizi sırasında hata (${safeName}):`, message);
@@ -2154,6 +2487,11 @@ server.listen(PORT, HOST, () => {
       .catch((error) => console.warn("[PERF] GSI performans profili otomatik güncellenemedi:", error.message));
   }
   startAutoScanScheduler(5 * 60 * 1000);
+  const scanFaceitIfEnabled = () => {
+    if (faceitClient.status().configured && faceitClient.status().autoScanEnabled && !getGamePerformanceStatus().active) void faceitClient.scan();
+  };
+  setTimeout(scanFaceitIfEnabled, 20000).unref();
+  setInterval(scanFaceitIfEnabled, 5 * 60 * 1000).unref();
 });
 
 for (const signal of ["SIGINT", "SIGTERM"]) {

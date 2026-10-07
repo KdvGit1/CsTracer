@@ -149,7 +149,7 @@ export function performanceComparison({ summary = null, livePlayer = null, progr
 
 export function latestUnanalyzedScannedMatch(scannedMatches = [], recentMatches = []) {
   const latest = [...(Array.isArray(scannedMatches) ? scannedMatches : [])]
-    .filter((match) => match?.id)
+    .filter((match) => match?.id && (match.source !== "faceit" || match.replayUrl))
     .sort((left, right) => Number(right.timestamp || 0) - Number(left.timestamp || 0))[0];
   if (!latest?.replayUrl) return null;
   const analyzed = (Array.isArray(recentMatches) ? recentMatches : []).some((match) =>
@@ -307,6 +307,7 @@ export class MatchAutomationStore {
 
     for (const rawMatch of Array.isArray(matches) ? matches : []) {
       const match = cleanMatchMeta(rawMatch);
+      const canAutoDownload = settings.autoDownloadLatestMatch && (rawMatch.source !== "faceit" || Boolean(rawMatch.replayUrl));
       if (!match.id || byMatch.has(match.id)) continue;
       const liveMap = String(liveState?.map?.name || "").replace(/^de_/, "").toLocaleLowerCase();
       const matchMap = match.map.toLocaleLowerCase();
@@ -321,8 +322,8 @@ export class MatchAutomationStore {
         id: `match:${match.id}`,
         matchId: match.id,
         type: "new-match",
-        status: settings.autoDownloadLatestMatch ? "queued" : "detected",
-        auto: settings.autoDownloadLatestMatch,
+        status: canAutoDownload ? "queued" : "detected",
+        auto: canAutoDownload,
         read: false,
         createdAt: now,
         updatedAt: now,
@@ -333,7 +334,9 @@ export class MatchAutomationStore {
           deaths: Number(liveState?.player?.deaths) || 0,
           assists: Number(liveState?.player?.assists) || 0,
         } : null,
-        message: settings.autoDownloadLatestMatch
+        message: rawMatch.source === "faceit" && !rawMatch.replayUrl
+          ? "FACEIT maçı bulundu. Son Maçlarım’daki Demo Yükle seçeneğiyle analiz edebilirsin."
+          : canAutoDownload
           ? "Otomatik indirme açık: maç indirme ve analiz sırasına alındı."
           : "Tam raporu hazırlamak için bildirime tıkla.",
       };

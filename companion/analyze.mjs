@@ -2,6 +2,7 @@ import { parseEvents, parseHeader, parseTicks } from "@laihoe/demoparser2";
 import { ANALYSIS_VERSION } from "./analysis_version.mjs";
 import { buildDuelAnalyst } from "./duel_analyst.mjs";
 import { createDuelGeometry } from "./duel_geometry.mjs";
+import { siteOfZone } from "./squad/maps.mjs";
 export { ANALYSIS_VERSION } from "./analysis_version.mjs";
 
 const CORE_EVENTS = [
@@ -109,6 +110,11 @@ function translateZone(zone) {
   };
   const key = normalizedKey(zone);
   return zones[key] || String(zone).replace(/([a-z])([A-Z])/g, "$1 $2");
+}
+
+function utilityItemCount(inventory) {
+  if (!Array.isArray(inventory)) return undefined;
+  return inventory.filter((item) => /smoke|flash|molotov|incendiary|he ?grenade|high explosive/i.test(String(item))).length;
 }
 
 function groupEvents(allRows) {
@@ -915,6 +921,16 @@ function buildPlayerReport(player, grouped, ticks, header, tickRate) {
     reason: startMoneyList.length ? undefined : "Round freeze ticklerinde para alanları bulunamadı.",
   };
 
+  // Utility'nin patladığı yer ve tick; T tarafı raporu siteye girişten önce
+  // atılan utility'yi bu listeden ayırır.
+  const utilityThrows = [
+    ["smoke", grouped.smokegrenade_detonate], ["flash", grouped.flashbang_detonate],
+    ["he", grouped.hegrenade_detonate], ["molotov", grouped.molotov_detonate],
+  ].flatMap(([type, records]) => (records || [])
+    .filter((record) => !isWarmup(record) && (matchesPlayer(record, "user", player) || matchesPlayer(record, "player", player)))
+    .map((record) => ({ type, tick: number(record, ["tick"]), x: Math.round(number(record, ["x"])), y: Math.round(number(record, ["y"])) })))
+    .sort((a, b) => a.tick - b.tick);
+
   const utilityDamage = hurts.filter((record) => /grenade|inferno|molotov|incendiary/i.test(text(record, ["weapon", "weapon_name"])))
     .reduce((sum, record) => sum + number(record, ["dmg_health", "health_damage", "damage"], 0), 0);
   const enemyBlindSeconds = blinds.reduce((sum, record) => sum + number(record, ["blind_duration", "duration"], 0), 0);
@@ -949,6 +965,7 @@ function buildPlayerReport(player, grouped, ticks, header, tickRate) {
       nearestTeammate: nearestTeammate === null ? null : Math.round(nearestTeammate),
       usedRecentFlash: recentFlash, traded, side: teamSide(team), speed,
       openingDeath: firstDeaths.get(round) === record, wasBlind,
+      unusedUtility: utilityItemCount(role(record, "user", "inventory")),
     };
   });
 
@@ -1288,6 +1305,7 @@ function buildPlayerReport(player, grouped, ticks, header, tickRate) {
     kastPercent, survivalPercent, utilityImpactRoundPercent, utilityImpactRoundSampleCount: rounds,
     deathDetails, killDetails, sideStats, weaponStats, movementProfile,
     sprayStats, crosshairStats, duelStats, duelAnalyst, economyStats, roundPaths, routeStats, recommendations,
+    utilityThrows,
   };
 }
 
@@ -1339,6 +1357,45 @@ export function quickDemoMeta(pathOrBuffer) {
       durationSeconds: 0,
     };
   }
+}
+
+// Round sınırları ve kesin bomba kurulumu. Rota noktalarından kurulan T tarafı
+// zaman çizelgesi bu kayıt varsa kurulum zamanını ve yerini buradan alır.
+export function buildRoundEvents(grouped, roundStarts, freezeEnds, roundEnds) {
+  const plants = (grouped.bomb_planted || []).filter((record) => !isWarmup(record));
+  const events = [];
+  for (let index = 0; index < roundEnds.length; index++) {
+    const startTick = number(freezeEnds[index] || roundStarts[index], ["tick"], 0);
+    const endTick = number(roundEnds[index], ["tick"], 0);
+    if (!startTick || !endTick || startTick >= endTick) continue;
+    const winner = String(value(roundEnds[index], ["winner", "winner_team"], "")).toUpperCase();
+    const winnerSide = winner === "3" || winner === "CT" ? "CT" : winner === "2" || winner === "T" ? "T" : "";
+    const plantRecord = plants.find((record) => {
+      const tick = number(record, ["tick"], 0);
+      return tick >= startTick && tick <= endTick;
+    });
+    let plant = null;
+    if (plantRecord) {
+      const zone = translateZone(role(plantRecord, "user", "last_place_name") ?? "");
+      plant = {
+        tick: number(plantRecord, ["tick"], 0),
+        zone,
+        site: siteOfZone(zone),
+        x: Math.round(number(plantRecord, ["user_X"], 0)),
+        y: Math.round(number(plantRecord, ["user_Y"], 0)),
+        planter: steamId(plantRecord, "user"),
+      };
+    }
+    events.push({
+      round: index + 1,
+      startTick,
+      endTick,
+      winnerSide,
+      reason: text(roundEnds[index], ["reason", "legacy_reason", "message"]),
+      plant,
+    });
+  }
+  return events;
 }
 
 export function analyzeDemo(pathOrBuffer) {
@@ -1413,5 +1470,6 @@ export function analyzeDemo(pathOrBuffer) {
   const tickIndex = buildTickIndex(mergeTickRows(detailTickRows, combatTickRows, pingRows));
   tickIndex.duelGeometry = createDuelGeometry(tickIndex, grouped, header, tickRate);
   const reports = players.map((player) => buildPlayerReport(player, grouped, tickIndex, header, tickRate));
-  return { header, players, reports, parserVersion: "0.42.0", analysisVersion: ANALYSIS_VERSION, tickRate };
+  const roundEvents = buildRoundEvents(grouped, roundStarts, freezeEnds, roundEnds);
+  return { header, players, reports, roundEvents, parserVersion: "0.42.0", analysisVersion: ANALYSIS_VERSION, tickRate };
 }

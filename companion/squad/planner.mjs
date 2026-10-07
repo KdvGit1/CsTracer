@@ -1,6 +1,7 @@
 import { buildSquadEvidence } from "./analytics.mjs";
 import { normalizeMapName, selectionFingerprint } from "./identity.mjs";
 import { squadMapConfig } from "./maps.mjs";
+import { buildPhasedPlans, buildTacticalMap, buildTeamTSide } from "./tactics.mjs";
 
 const round1 = (value) => Math.round(Number(value || 0) * 10) / 10;
 
@@ -169,10 +170,17 @@ export function buildSquadReport(matches, roster, map, options = {}) {
   const tAssignments = bestUniqueAssignment(players, roleSlots, (player, slot) => playerRoleScores(player)[slot.id]);
   const ctAssignments = bestUniqueAssignment(players, config.ct, routeAffinity);
   const weapons = assignWeapons(players, tAssignments);
-  const roundPlans = buildRoundPlans(config, tAssignments, ctAssignments, players);
+  const templatePlans = buildRoundPlans(config, tAssignments, ctAssignments, players);
+  const evidenceIds = new Set(evidence.matchIds);
+  const tSide = buildTeamTSide((Array.isArray(matches) ? matches : []).filter((match) => evidenceIds.has(match.id)), roster, options.ownerSteamId);
+  const tactical = buildTacticalMap(options.mapMatches || matches, map, { ownerSteamId: options.ownerSteamId, roster });
+  const phasedPlans = buildPhasedPlans(tactical, tAssignments);
+  // Veriden üretilen aşamalı planlar önce gelir; şablon planlar canlı koçta
+  // cooldown sırasında alternatif olarak kalır.
+  const roundPlans = phasedPlans.length ? [...phasedPlans, ...templatePlans] : templatePlans;
 
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     generatedAt: Date.now(),
     id: `${selectionFingerprint(roster)}_${normalizeMapName(map)}`,
     map: normalizeMapName(map),
@@ -184,11 +192,15 @@ export function buildSquadReport(matches, roster, map, options = {}) {
       ct: ctAssignments.map((assignment) => ({ player: assignment.player.player, position: assignment.slot.id, positionLabel: assignment.slot.label, fitScore: assignment.score, confidence: assignment.player.evidence.confidence })),
     },
     weapons,
+    tSide,
+    tactical,
     playbook: {
       rules: [
         "Plan bir emir değil, kanıta dayalı başlangıç noktasıdır; canlı maç sonucu önceliklidir.",
         "Entry ile Trader arasındaki mesafe takas alınabilecek kadar kısa tutulur.",
         "Aynı kaybedilen rota cooldown süresinde tekrar zorlanmaz.",
+        "Default bir yere varmalı: kill alınan tarafa hemen yüklenin, son 25 saniyeye execute bırakmayın.",
+        "Bomba kurulunca kill aramayın; bombayı gören çapraz pozisyonlarla oynayın.",
         "Ekonomi bozulursa pahalı rol dağılımı yerine takım buy seviyesi korunur.",
       ],
       roundPlans,

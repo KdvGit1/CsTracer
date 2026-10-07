@@ -1,4 +1,4 @@
-import manifest from "./radar-manifest.json";
+import manifest from "../shared/radar-manifest.json";
 export { worldToRadar, radarPathSegments } from "../shared/radar.mjs";
 export type RadarMap = {
   name: string;

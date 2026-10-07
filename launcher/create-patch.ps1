@@ -55,6 +55,7 @@ foreach ($module in $companionRuntimeModules) {
 # 4c. Dynamically copy ALL root files (*.cmd, *.bat, *.ps1, *.json, *.md, *.png, *.ico, etc.)
 # Exclude hidden files, temp caches, env secrets and source lockfiles
 $excludedRootPatterns = @('^\.env', '\.tsbuildinfo$', 'package-lock\.json$', '^\.git', 'tsconfig\.json$', 'drizzle\.config\.ts$', 'next\.config\.ts$', 'vite\.config\.ts$', 'eslint\.config\.mjs$', 'postcss\.config\.mjs$')
+$excludedRootPatterns += '^(faceit_config|faceit_matches)\.json$'
 Get-ChildItem -LiteralPath $root -File | ForEach-Object {
   $fileName = $_.Name
   $shouldExclude = $false
@@ -82,6 +83,8 @@ $requiredPatchFiles = @(
   "companion\match_storage.mjs",
   "companion\recent-matches-compactor.mjs",
   "companion\steam_downloader.mjs",
+  "companion\faceit.mjs",
+  "companion\faceit_demo.mjs",
   "companion\steam_scan_job.mjs",
   "shared\match_dates.mjs",
   "companion\steam_http.mjs",

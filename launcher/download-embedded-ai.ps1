@@ -1,7 +1,8 @@
-param([switch]$Force)
+﻿param([switch]$Force, [string]$TargetRoot = "")
 
 $ErrorActionPreference = "Stop"
-$tracerRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+# Masaüstü sürümü dosyaları kullanıcı veri klasörüne (TRACER/ai) kurar.
+$tracerRoot = if ($TargetRoot) { [System.IO.Path]::GetFullPath($TargetRoot) } else { [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)) }
 $runtimeRoot = Join-Path $tracerRoot "runtime"
 $cpuTarget = Join-Path $runtimeRoot "llama"
 $cudaTarget = Join-Path $runtimeRoot "llama-cuda"

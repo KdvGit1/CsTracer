@@ -4,6 +4,7 @@ import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "
 import { radarMapFor, worldToRadar, radarPathSegments } from "./map-data";
 import DuelAnalyst from "./components/DuelAnalyst";
 import "./analysis.css";
+import "./tactics.css";
 import "./experience.css";
 import "./motion.css";
 import MotionSettings from "./components/MotionSettings";
@@ -19,6 +20,7 @@ import {
   IconDuel,
   IconEconomy,
   IconSideAnalysis,
+  IconTarget,
   IconWeapon,
   IconMap,
   IconPlan,
@@ -43,6 +45,9 @@ import UpdateModal, { UpdateInfo } from "./components/UpdateModal";
 import LogsModal from "./components/LogsModal";
 import FullMatchReportModal from "./components/FullMatchReportModal";
 import { APP_VERSION, COMPANION_URL, PROGRESS_URL } from "./lib/config";
+import { TSideReport } from "./components/TSideReport";
+import { AiInstallCard } from "./components/AiInstallCard";
+import { desktopBridge } from "./lib/desktop";
 import { getAngleTier, getKastTier, getSprayTier, readableText } from "./lib/format";
 import { COACH_RULES, SEVERITY_LABEL, buildCoachPacket, buildDeathPatterns, explainMovement } from "./lib/coaching";
 import { buildCompactSummary, buildDeterministicFullReport } from "./lib/report";
@@ -150,9 +155,6 @@ export default function Home() {
   const [aiInsight, setAiInsight] = useState<AiInsight | null>(null);
   const [fullMatchReport, setFullMatchReport] = useState<FullMatchReport | null>(null);
   const [fullReportModalOpen, setFullReportModalOpen] = useState(false);
-  const [faceitNickname, setFaceitNickname] = useState("");
-  const [faceitApiKey, setFaceitApiKey] = useState("");
-  const [sourceMessage, setSourceMessage] = useState("");
   const [sideFilter, setSideFilter] = useState<"all" | "CT" | "T">("all");
   const [showRoutePaths, setShowRoutePaths] = useState(true);
   const [selectedRouteRound, setSelectedRouteRound] = useState<number | "all">("all");
@@ -177,6 +179,12 @@ export default function Home() {
   async function checkUpdates() {
     setUpdateChecking(true);
     try {
+      // Kurulu masaüstü uygulamasında güncellemeyi Velopack yönetir.
+      const desktop = desktopBridge();
+      if (desktop) {
+        setUpdateInfo(await desktop.checkForUpdates());
+        return;
+      }
       const res = await fetch(`${COMPANION_URL}/update/check`);
       if (res.ok) {
         const data = (await res.json()) as UpdateInfo;
@@ -263,6 +271,11 @@ export default function Home() {
 
   async function shutdownTracer() {
     if (!window.confirm("TRACER ve tüm arka plan servisleri tamamen kapatılsın mı?")) return;
+    const desktop = desktopBridge();
+    if (desktop) {
+      await desktop.quit();
+      return;
+    }
     try {
       if (navigator.sendBeacon) {
         navigator.sendBeacon(`${COMPANION_URL}/shutdown`);
@@ -809,18 +822,6 @@ export default function Home() {
     }
   }
 
-  async function checkFaceit() {
-    setSourceMessage("FACEIT profili kontrol ediliyor…");
-    try {
-      const response = await fetch(`/api/faceit/player?nickname=${encodeURIComponent(faceitNickname)}`, { headers: faceitApiKey ? { "X-Faceit-Api-Key": faceitApiKey } : {} });
-      const payload = (await response.json()) as { error?: string; player?: { nickname?: string }; matches?: unknown[] };
-      if (!response.ok) throw new Error(payload.error || "FACEIT sorgusu başarısız");
-      setSourceMessage(`${payload.player?.nickname || "Oyuncu"} bulundu · ${payload.matches?.length ?? 0} son maç hazır.`);
-    } catch (sourceError) {
-      setSourceMessage(sourceError instanceof Error ? sourceError.message : "FACEIT bağlantısı kurulamadı.");
-    }
-  }
-
   function openDownloadedMatchAnalysis(analysis: import("./components/RecentMatchesView").RecentMatchAnalysis, match?: ScannedMatchItem) {
     if (analysis?.reports) applyReports(analysis.reports, analysis.analysisVersion);
     setFileName(analysis.header?.map_name ? `de_${analysis.header.map_name.replace(/^de_/, "")}` : "Otomatik CS2 Maçı");
@@ -847,6 +848,7 @@ export default function Home() {
           <button className={`nav-item ${activeSection === "duel-analyst" ? "active" : ""}`} onClick={() => navigateTo("duel-analyst")}><IconDuel size={15} /> Düello Analisti</button>
           <button className={`nav-item ${activeSection === "economy-view" ? "active" : ""}`} onClick={() => navigateTo("economy-view")}><IconEconomy size={15} /> Ekonomi</button>
           <button className={`nav-item ${activeSection === "side-analysis" ? "active" : ""}`} onClick={() => navigateTo("side-analysis")}><IconSideAnalysis size={15} /> Taraf analizi</button>
+          <button className={`nav-item ${activeSection === "t-side-rules" ? "active" : ""}`} onClick={() => navigateTo("t-side-rules")}><IconTarget size={15} /> T tarafı kuralları</button>
           <button className={`nav-item ${activeSection === "weapon-profile" ? "active" : ""}`} onClick={() => navigateTo("weapon-profile")}><IconWeapon size={15} /> Silah profili</button>
           <button className={`nav-item ${activeSection === "map-analysis" ? "active" : ""}`} onClick={() => navigateTo("map-analysis")}><IconMap size={15} /> Harita olayları</button>
           <button className={`nav-item ${activeSection === "development" ? "active" : ""}`} onClick={() => navigateTo("development")}><IconPlan size={15} /> Gelişim planı</button>
@@ -1020,6 +1022,13 @@ export default function Home() {
             })}
           </div> : <div className="section-empty"><b>CT/T değerlendirmesi için demo gerekli</b><span>Demosuz ekranda taraf istatistiği veya örnek sonuç gösterilmez.</span></div>}
           {report && <p className="data-caveat">Taraf round sayıları freeze/end tick aralıklarındaki gerçek takım bilgisinden hesaplanır; sessiz roundlar da paydaya dahildir.</p>}
+        </section>
+
+        <section className="tside-section" id="t-side-rules">
+          <div className="section-title-row"><div><p className="eyebrow">T TARAFI NASIL OYNANIR</p><h2>Alan al, erken ölme, takasla, zamanında gir, bomba için oyna</h2></div><span>{report?.tSide ? `${report.tSide.tRounds} T roundu ölçüldü` : "Rota verisi bekleniyor"}</span></div>
+          {report?.tSide && report.tSide.tRounds > 0
+            ? <TSideReport summary={report.tSide} />
+            : <div className="section-empty"><b>T tarafı kuralları için rota verisi gerekli</b><span>Maçı Son Maçlarım ekranından açtığında ya da demoyu yerel parser ile analiz ettiğinde 10 kural round zaman çizelgesinden hesaplanır.</span></div>}
         </section>
 
         <div className="dashboard-grid">
@@ -1682,11 +1691,11 @@ export default function Home() {
             <h2 id="settings-title">Yerel koç motoru</h2>
           <p>Koç, demodan çıkarılan istatistikleri bu bilgisayarda yorumlar. Raporda CT/T performansı, silah kullanımı, ölümler ve konum bilgileri yer alır. Varsayılan model internet bağlantısı gerektirmez.</p>
             <div className="engine-selector" role="radiogroup" aria-label="Yerel koç motoru">
-              <button className={coachEngine === "embedded" ? "selected" : ""} role="radio" aria-checked={coachEngine === "embedded"} onClick={() => { setCoachEngine("embedded"); setCoachState("unknown"); }}><b>Gömülü model</b><span>Ollama gerekmez · RAR içinde</span></button>
+              <button className={coachEngine === "embedded" ? "selected" : ""} role="radio" aria-checked={coachEngine === "embedded"} onClick={() => { setCoachEngine("embedded"); setCoachState("unknown"); }}><b>Gömülü model</b><span>Ollama gerekmez · cihazda çalışır</span></button>
               <button className={coachEngine === "ollama" ? "selected" : ""} role="radio" aria-checked={coachEngine === "ollama"} onClick={() => { setCoachEngine("ollama"); setCoachState("unknown"); }}><b>Ollama</b><span>İsteğe bağlı alternatif</span></button>
             </div>
             {coachEngine === "embedded" ? (
-              <div className="embedded-model-card"><span>PAKETTEKİ MODEL</span><b>{embeddedModelName}</b><small>{embeddedBackendLabel}</small><p>NVIDIA CUDA uygunsa model otomatik olarak GPU/VRAM üzerinde çalışır; CUDA başlatılamazsa CPU yedeğine geçer. Yanıt tamamlanınca ayrı model işlemi kapatılır; oyun sırasında RAM/VRAM’de model tutulmaz.</p></div>
+              <><AiInstallCard onReady={() => void testCoachEngine()} /><div className="embedded-model-card"><span>PAKETTEKİ MODEL</span><b>{embeddedModelName}</b><small>{embeddedBackendLabel}</small><p>NVIDIA CUDA uygunsa model otomatik olarak GPU/VRAM üzerinde çalışır; CUDA başlatılamazsa CPU yedeğine geçer. Yanıt tamamlanınca ayrı model işlemi kapatılır; oyun sırasında RAM/VRAM’de model tutulmaz.</p></div></>
             ) : <>
               <label>Sunucu adresi<input value={ollamaUrl} onChange={(event) => setOllamaUrl(event.target.value)} /></label>
               <label>Model<input list="ollama-models" value={ollamaModel} onChange={(event) => setOllamaModel(event.target.value)} /></label>
@@ -1707,20 +1716,19 @@ export default function Home() {
                 <p className="connect-explainer">Steam maçları yalnız <b>Son Maçlarım → Steam Bağlantısı</b> üzerinden yönetilir. Web API key, Game Authentication Code veya paylaşım kodu gerekmez.</p>
                 <div className="connect-steps">
                   <div><span>1</span><p><b>Son Maçlarım sekmesini aç</b><small>Sağ üstteki Steam Bağlantısı düğmesine bas.</small></p></div>
-                  <div><span>2</span><p><b>Tarayıcı oturumunu bir kez kaydet</b><small>steamLoginSecure ve sessionid değerleri sonraki açılışlarda korunur.</small></p></div>
+                  <div><span>2</span><p><b>Telefonundaki Steam uygulamasıyla QR okut</b><small>Şifre girmezsin; oturum bu bilgisayarda saklanır ve otomatik yenilenir.</small></p></div>
                   <div><span>3</span><p><b>İstediğin maçları sıraya ekle</b><small>Maçlar seçtiğin sırayla indirilir ve analiz edilir.</small></p></div>
                 </div>
-                <footer><span>?</span><p>Kayıtlı çerez boş alan yüzünden silinmez; yalnız Steam açıkça süresi doldu yanıtı verirse yenilenmesi istenir.</p><a href="https://steamcommunity.com/my/gcpd/730/?tab=matchhistorypremier" target="_blank" rel="noreferrer">Steam geçmişini aç <IconExternalLink size={12} style={{ display: "inline-block", verticalAlign: "middle" }} /></a></footer>
+                <footer><span>?</span><p>QR ile bağlandığında Steam oturumu süresi dolmadan kendiliğinden yenilenir. Çerezle bağlanma seçeneği Gelişmiş bölümünde durur.</p><a href="https://steamcommunity.com/my/gcpd/730/?tab=matchhistorypremier" target="_blank" rel="noreferrer">Steam geçmişini aç <IconExternalLink size={12} style={{ display: "inline-block", verticalAlign: "middle" }} /></a></footer>
               </section>
               <section className="connect-card faceit-connect">
-                <header><span>02</span><div><b>FACEIT</b><small>Herkese açık maç geçmişi için yalnızca kullanıcı adı</small></div><em>Şifresiz</em></header>
-                <p className="connect-explainer">TRACER senden FACEIT şifresi istemez. Kendi FACEIT Developer App’inden oluşturduğun Data API key ve kullanıcı adıyla herkese açık maç geçmişini okur; anahtar bu sayfada saklanmaz.</p>
+                <header><span>02</span><div><b>FACEIT</b><small>Steam maçlarıyla aynı geçmiş ve tam demo analizi</small></div><em>Bağlantı</em></header>
+                <p className="connect-explainer"><b>Son Maçlarım → FACEIT Bağlantısı</b> bölümüne Data API key ve kullanıcı adını kaydet. FACEIT maçların gerçek maç tarihine göre Steam maçlarınla birlikte gösterilir.</p>
                 <div className="faceit-key-links"><a href="https://developers.faceit.com/" target="_blank" rel="noreferrer">FACEIT Developer Portal’ı aç <IconExternalLink size={12} style={{ display: "inline-block", verticalAlign: "middle" }} /></a><a href="https://docs.faceit.com/docs/data-api/" target="_blank" rel="noreferrer">Data API key rehberi <IconExternalLink size={12} style={{ display: "inline-block", verticalAlign: "middle" }} /></a></div>
-                <div className="faceit-quick"><input type="password" autoComplete="off" aria-label="FACEIT Data API key" placeholder="FACEIT Data API key" value={faceitApiKey} onChange={(event) => setFaceitApiKey(event.target.value.trim())} /><input aria-label="FACEIT kullanıcı adı" placeholder="FACEIT kullanıcı adın" value={faceitNickname} onChange={(event) => setFaceitNickname(event.target.value)} /><button className="upload-button" onClick={checkFaceit}>Profili bul</button><a href="https://www.faceit.com/en/login" target="_blank" rel="noreferrer">FACEIT’te oturum aç <IconExternalLink size={12} style={{ display: "inline-block", verticalAlign: "middle" }} /></a></div>
-                <details className="oauth-note"><summary>Tek tık OAuth bağlantısı neden henüz yok?</summary><p>FACEIT Connect için kayıtlı bir OAuth istemcisi, izin ekranı, yönlendirme adresi ve güvenli sunucu tarafı kod değişimi gerekir. Sahte bir “bağlan” butonu yerine şimdilik şifresiz kullanıcı adı akışı kullanılıyor.</p><a href="https://docs.faceit.com/getting-started/authentication/oauth2/" target="_blank" rel="noreferrer">Resmî FACEIT OAuth rehberi <IconExternalLink size={12} style={{ display: "inline-block", verticalAlign: "middle" }} /></a></details>
+                <div className="faceit-quick"><button className="upload-button" onClick={() => { setSettingsOpen(false); setActiveView("recent"); setActiveSection("recent"); }}>Son Maçlarım’a Git</button></div>
+                <p className="connect-explainer">Otomatik demo indirme için ayrıca Downloads API izinli token gerekir. Tokenın yoksa maç kartındaki <b>Demo Yükle ve Analiz Et</b> seçeneğiyle .dem veya .dem.gz dosyasını analiz edebilirsin. Anahtarlar yalnız bu bilgisayarda saklanır.</p>
               </section>
             </div>
-            {sourceMessage && <div className="connection-result">{sourceMessage}</div>}
             <hr style={{ margin: "20px 0 14px", borderColor: "rgba(255, 255, 255, 0.08)" }} />
             <p className="eyebrow" style={{ color: "#ff6b6b" }}>UYGULAMAYI KAPAT</p>
             <div style={{ background: "rgba(255, 107, 107, 0.08)", border: "1px solid rgba(255, 107, 107, 0.25)", borderRadius: "10px", padding: "14px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>

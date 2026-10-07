@@ -5,6 +5,12 @@ import { COMPANION_URL } from "../lib/config";
 import { formatMapTitle, MapEmblem } from "./MapEmblem";
 import { IconCheck, IconMap, IconPlan, IconRefresh, IconShield, IconSparkles, IconWarning, IconWeapon, IconZap } from "./NavIcons";
 import { useToast } from "./Toast";
+import { TSideReport } from "./TSideReport";
+import { SquadMapPlan } from "./SquadMapPlan";
+import { StratPicker } from "./StratPicker";
+import { DiscordSharePanel, type SquadDiscordStatus } from "./DiscordSharePanel";
+import { SquadLiveBoard, type LiveClock } from "./SquadLiveBoard";
+import type { TacticalMap, TacticalPhase, TeamTSideSummary } from "../lib/types";
 
 type SquadPlayer = { steamid: string; name: string };
 type SquadTeam = { id: string; label: string; players: SquadPlayer[] };
@@ -40,7 +46,7 @@ type Assignment = { player: SquadPlayer; role?: string; roleLabel?: string; desc
 type WeaponAssignment = { player: SquadPlayer; role: string; status: string; primaryBuy: string; secondaryBuy: string; evidence: { bestCategory: string; categoryScore: number; confidence: number } };
 type RouteEvidence = { zone: string; rounds: number; adjustedWinRate: number; confidence: number };
 type PlayerCard = { player: SquadPlayer; confidence: { matches: number; rounds: number; confidence: number; confidenceLabel: string }; bestCTRoute: RouteEvidence | null; bestTRoute: RouteEvidence | null; bestWeapon: { label: string; kills: number; confidence: number } | null; overall: { kd: number; adr: number; openingDelta: number; utilityPerRound: number } };
-type RoundPlan = { id: string; side: "CT" | "T"; buy: string; title: string; lane: string; goal: string; evidence?: { historicalScore: number; confidence: number; sampleRounds: number }; tasks: Array<{ role: string; playerName: string; text: string }> };
+type RoundPlan = { id: string; side: "CT" | "T"; buy: string; title: string; lane: string; goal: string; evidence?: { historicalScore: number; confidence: number; sampleRounds: number; winRate?: number | null; avgCtSetup?: number | null }; tasks: Array<{ role: string; playerName: string; text: string }>; phases?: TacticalPhase[]; dataDriven?: boolean };
 type SquadReport = {
   id: string;
   map: string;
@@ -52,6 +58,8 @@ type SquadReport = {
   playbook: { rules: string[]; roundPlans: RoundPlan[] };
   playerCards: PlayerCard[];
   limitations: string[];
+  tSide?: TeamTSideSummary;
+  tactical?: TacticalMap;
 };
 type SavedSquad = { id: string; name: string; map: string; roster: SquadPlayer[]; notes: string; report: SquadReport | null; updatedAt: number };
 type LiveSession = {
@@ -69,6 +77,8 @@ type LiveSession = {
   cooldowns: Record<string, number>;
   notes: string;
   capability: { allPlayers: boolean; localPosition: boolean; mode: string; message: string };
+  clock?: LiveClock | null;
+  self?: { x: number; y: number; z: number; alive: boolean } | null;
 };
 
 async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -113,11 +123,14 @@ export default function TeamCoachView() {
   const [selectedMatchIds, setSelectedMatchIds] = useState<string[]>([]);
   const [report, setReport] = useState<SquadReport | null>(null);
   const [squadId, setSquadId] = useState("");
-  const [tab, setTab] = useState<"setup" | "overview" | "roles" | "playbook" | "live">("setup");
+  const [tab, setTab] = useState<"setup" | "overview" | "strat" | "tside" | "map" | "roles" | "playbook" | "live">("setup");
+  const [planId, setPlanId] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [live, setLive] = useState<LiveSession | null>(null);
+  const [discord, setDiscord] = useState<SquadDiscordStatus | null>(null);
+  const [discordBusy, setDiscordBusy] = useState(false);
   const [notes, setNotes] = useState("");
   const [focusMode, setFocusMode] = useState(false);
   const [discovering, setDiscovering] = useState(false);
@@ -221,9 +234,10 @@ export default function TeamCoachView() {
   useEffect(() => {
     if (tab !== "live" || !squadId || !live?.active) return;
     const timer = window.setInterval(() => {
-      void jsonRequest<{ session: LiveSession }>(`/squads/${encodeURIComponent(squadId)}/live`)
+      void jsonRequest<{ session: LiveSession; discord?: SquadDiscordStatus }>(`/squads/${encodeURIComponent(squadId)}/live`)
         .then((payload) => {
           setLive((current) => current?.updatedAt === payload.session.updatedAt ? current : payload.session);
+          if (payload.discord) setDiscord(payload.discord);
         })
         .catch(() => { /* Companion geçici olarak meşgulse mevcut plan ekranda kalır. */ });
     }, 1500);
@@ -331,7 +345,7 @@ export default function TeamCoachView() {
       setReport(payload.report);
       setSquadId(payload.squad.id);
       setNotes(payload.squad.notes || "");
-      setTab("overview");
+      setTab("strat");
       setMessage("");
       toast.success("Takım koçu raporu hazır.");
       void loadArchive();
@@ -348,7 +362,7 @@ export default function TeamCoachView() {
     setSquadId(squad.id);
     setMap(squad.map);
     setNotes(squad.notes || "");
-    setTab("overview");
+    setTab("strat");
     setMessage("");
   }
 
@@ -366,6 +380,49 @@ export default function TeamCoachView() {
     } finally {
       setBusy(false);
     }
+  }
+
+  useEffect(() => {
+    if (!squadId || (tab !== "live" && tab !== "map")) return;
+    let cancelled = false;
+    void jsonRequest<{ discord: SquadDiscordStatus }>(`/squads/${encodeURIComponent(squadId)}/discord`)
+      .then((payload) => { if (!cancelled) setDiscord(payload.discord); })
+      .catch(() => { /* Eski companion sürümünde bu uç nokta yoksa bölüm pasif kalır. */ });
+    return () => { cancelled = true; };
+  }, [squadId, tab]);
+
+  async function toggleDiscord(enabled: boolean) {
+    if (!squadId) return;
+    setDiscordBusy(true);
+    try {
+      const payload = await jsonRequest<{ discord: SquadDiscordStatus }>(`/squads/${encodeURIComponent(squadId)}/discord`, { method: "POST", body: JSON.stringify({ enabled }) });
+      setDiscord(payload.discord);
+      toast.success(enabled ? "Plan Discord'a gönderildi; canlı round mesajı her round güncellenecek." : "Discord canlı yayını kapatıldı.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Discord ayarı değiştirilemedi.");
+    } finally {
+      setDiscordBusy(false);
+    }
+  }
+
+  async function sendPlanToDiscord() {
+    if (!squadId) return;
+    setDiscordBusy(true);
+    try {
+      const payload = await jsonRequest<{ discord: SquadDiscordStatus }>(`/squads/${encodeURIComponent(squadId)}/discord/plan`, { method: "POST", body: "{}" });
+      setDiscord(payload.discord);
+      toast.success("Harita planı Discord kanalına gönderildi.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Plan Discord'a gönderilemedi.");
+    } finally {
+      setDiscordBusy(false);
+    }
+  }
+
+  function openSecondScreen() {
+    if (!squadId) return;
+    const popup = window.open(`/yan-ekran?squad=${encodeURIComponent(squadId)}`, "tracer-yan-ekran", "popup,width=620,height=980");
+    if (!popup) toast.info("Açılır pencere engellendi; tarayıcıda bu site için açılır pencerelere izin ver.");
   }
 
   async function sendFeedback(outcome?: "success" | "failed", personal?: boolean) {
@@ -417,6 +474,9 @@ export default function TeamCoachView() {
         <nav className="squad-tabs" aria-label="Takım raporu bölümleri">
           <button className={tab === "setup" ? "active" : ""} onClick={() => setTab("setup")}>Yeni rapor</button>
           <button className={tab === "overview" ? "active" : ""} onClick={() => setTab("overview")}>Takım özeti</button>
+          <button className={tab === "strat" ? "active" : ""} onClick={() => setTab("strat")}>T taktiği</button>
+          <button className={tab === "tside" ? "active" : ""} onClick={() => setTab("tside")}>T kuralları</button>
+          <button className={tab === "map" ? "active" : ""} onClick={() => setTab("map")}>Harita planı</button>
           <button className={tab === "roles" ? "active" : ""} onClick={() => setTab("roles")}>Roller & silahlar</button>
           <button className={tab === "playbook" ? "active" : ""} onClick={() => setTab("playbook")}>Oyun kitabı</button>
           <button className={tab === "live" ? "active live" : "live"} onClick={() => live ? setTab("live") : void startLive()}><span /> Canlı round</button>
@@ -487,6 +547,23 @@ export default function TeamCoachView() {
         </div>
       )}
 
+      {report && tab === "strat" && squadId && <StratPicker key={squadId} squadId={squadId} />}
+
+      {report && tab === "tside" && (
+        report.tSide && report.tSide.tRounds > 0
+          ? <section className="squad-report-section tside-section"><TSideReport summary={report.tSide} team={report.tSide} /></section>
+          : <div className="squad-message"><IconWarning size={15} /> T kuralları için raporu yeniden üret. Rota noktası olan analiz edilmiş maçlar gerekiyor.</div>
+      )}
+
+      {report && tab === "map" && (
+        report.tactical && report.tactical.holdRounds > 0
+          ? <>
+            <DiscordSharePanel status={discord} busy={discordBusy} compact onToggle={(enabled) => void toggleDiscord(enabled)} onSendPlan={() => void sendPlanToDiscord()} />
+            <SquadMapPlan report={report} planId={planId} onSelectPlan={setPlanId} />
+          </>
+          : <div className="squad-message"><IconWarning size={15} /> Harita planı için raporu yeniden üret. Bu haritada rota noktası olan analiz edilmiş maç gerekiyor.</div>
+      )}
+
       {report && tab === "roles" && (
         <div className="squad-role-layout">
           <section className="squad-report-section"><header><IconShield size={17} /><div><h2>CT bölge dağılımı</h2><p>Rota başarısı, CT K/D-ADR ve rol uyumu birlikte optimize edildi.</p></div></header><div className="assignment-list">{report.assignments.ct.map((item) => <article key={item.player.steamid}><span>{item.positionLabel}</span><b>{item.player.name}</b><small>Uyum {Math.round(item.fitScore)} · veri yeterliliği %{item.confidence}</small></article>)}</div></section>
@@ -504,15 +581,13 @@ export default function TeamCoachView() {
 
       {report && tab === "live" && (
         <div className="squad-live-layout">
-          <header className="squad-live-status"><div><span className={live?.connected ? "connected" : ""} />{live?.connected ? "GSI BAĞLI · CANLI TAKIM TAHTASI" : "GSI BEKLENİYOR"}</div><b>{live?.side || "?"} · R{live?.currentPlan?.round || live?.round || 1}</b><strong>CT {live?.score?.CT || 0} : {live?.score?.T || 0} T</strong><button onClick={() => setFocusMode((value) => !value)}>{focusMode ? "Normal görünüme dön" : "Yan ekran modu"}</button></header>
+          <header className="squad-live-status"><div><span className={live?.connected ? "connected" : ""} />{live?.connected ? "GSI BAĞLI · CANLI TAKIM TAHTASI" : "GSI BEKLENİYOR"}</div><b>{live?.side || "?"} · R{live?.currentPlan?.round || live?.round || 1}</b><strong>CT {live?.score?.CT || 0} : {live?.score?.T || 0} T</strong><div className="live-header-actions"><button onClick={() => setFocusMode((value) => !value)}>{focusMode ? "Normal görünüme dön" : "Yan ekran modu"}</button><button onClick={() => openSecondScreen()}>Ayrı pencerede aç</button></div></header>
           {live?.statusMessage && <div className="squad-message"><IconWarning size={15} /> {live.statusMessage}</div>}
-          <section className="current-round-plan">
-            <div className="round-plan-kicker"><span>BU ROUND</span><em>{live?.currentPlan?.buyState || "ekonomi bekleniyor"}</em></div>
-            <h2>{live?.currentPlan?.title || "CS2 bağlantısı ve round başlangıcı bekleniyor"}</h2>
-            <p>{live?.currentPlan?.goal || "GSI yapılandırmasını Canlı Koç ekranından kurduktan sonra plan otomatik gelecek."}</p>
-            {live?.currentPlan && <><div className="live-lane"><IconZap size={15} /> Ana rota: <b>{live.currentPlan.lane}</b></div><div className="live-task-grid">{live.currentPlan.tasks.map((task, index) => <article key={`${task.playerName}-${index}`}><span>{task.role}</span><b>{task.playerName}</b><p>{task.text}</p></article>)}</div><small className="adaptation-note">{live.currentPlan.adaptation}</small></>}
+          <section className="current-round-plan has-board">
+            <SquadLiveBoard map={report.map} plan={live?.currentPlan || null} clock={live?.clock} self={live?.self} holds={report.tactical?.holds} />
           </section>
           <aside className="live-coach-side">
+            <DiscordSharePanel status={discord} busy={discordBusy} onToggle={(enabled) => void toggleDiscord(enabled)} onSendPlan={() => void sendPlanToDiscord()} />
             <section><h3>Round geri bildirimi</h3><p>Otomatik GSI sonucu gelmezse takım sonucunu elle işaretle.</p><div className="feedback-buttons"><button className="success" onClick={() => void sendFeedback("success")}>Plan başarılı</button><button className="failed" onClick={() => void sendFeedback("failed")}>Rota işlemedi</button><button onClick={() => void sendFeedback(undefined, true)}>Sadece kişisel hata</button></div></section>
             <section><h3>Takım notları</h3><textarea value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Utility sırası, rakip alışkanlığı, round çağrısı…" /><button className="ghost-button" onClick={() => void saveNotes()}>Notları kaydet</button></section>
             <section className="gsi-capability"><h3>Veri kapsamı</h3><p>{live?.capability?.message || "Canlı veri bekleniyor."}</p><small>Radmin/VPN gerekmez. Her oyuncunun aynı demo ve canlı maç verisinden deterministik plan üretmesi yeterlidir.</small></section>

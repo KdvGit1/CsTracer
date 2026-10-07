@@ -11,6 +11,8 @@ import { compactRecentMatchesForStorage } from "./match_storage.mjs";
 import { SquadStore } from "./squad/store.mjs";
 import { normalizeSteamId } from "./squad/identity.mjs";
 import { createSteamScanJob, sameSteamScanSession } from "./steam_scan_job.mjs";
+import { FaceitClient } from "./faceit.mjs";
+import { downloadFaceitDemo, importFaceitDemo } from "./faceit_demo.mjs";
 import {
   ANALYSIS_HISTORY_LIMIT,
   MatchAutomationStore,
@@ -26,6 +28,7 @@ const SESSION_FILE = join(DATA_DIR, "steam_session.json");
 const MATCHES_FILE = join(DATA_DIR, "recent_matches.json");
 const SCANNED_FILE = join(DATA_DIR, "scanned_matches.json");
 const DEMOS_DIR = join(DATA_DIR, "recent_demos");
+export const faceitClient = new FaceitClient(DATA_DIR);
 const squadStore = new SquadStore(DATA_DIR);
 const automationStore = new MatchAutomationStore(DATA_DIR);
 let bz2FactoryPromise = null;
@@ -175,6 +178,12 @@ export function mergeSteamSession(current = {}, sessionData = {}) {
   if (Object.hasOwn(incoming, "sessionid")) incoming.sessionid = normalizeSteamSessionId(incoming.sessionid);
 
   const merged = { ...current, ...incoming };
+  // Elle yapıştırılan çerez QR girişinin yenileme anahtarıyla eşleşmeyebilir;
+  // anahtar yalnız aynı kayıtla birlikte geldiğinde korunur.
+  if (hasNewLoginCookie && !Object.hasOwn(incoming, "refreshTokenProtected") && merged.steamLoginSecure !== current.steamLoginSecure) {
+    merged.refreshTokenProtected = "";
+    merged.loginMethod = merged.steamLoginSecure ? "cookie" : "";
+  }
   if (hasNewLoginCookie) {
     // Yeni çerez başka hesaba ait olabilir. Eski SteamID'yi asla yeni çerezle
     // birleştirme; kimliği her zaman girilen çerezin kendisinden yeniden çıkar.
@@ -357,6 +366,10 @@ export function saveRecentMatches(matches) {
 
 // 4. Scanned Matches Storage (Metadata & Summaries found on Steam)
 export function getScannedMatches() {
+  return [...getSteamScannedMatches(), ...faceitClient.getMatches()].sort((a, b) => b.timestamp - a.timestamp);
+}
+
+function getSteamScannedMatches() {
   try {
     if (existsSync(SCANNED_FILE)) {
       const raw = readFileSync(SCANNED_FILE, "utf-8");
@@ -371,7 +384,7 @@ export function getScannedMatches() {
 
 export function saveScannedMatches(matches) {
   try {
-    atomicWriteJson(SCANNED_FILE, matches);
+    atomicWriteJson(SCANNED_FILE, matches.filter((match) => match.source !== "faceit"));
   } catch (err) {
     console.error("[STEAM-GCPD] Taranan maçlar kaydetme hatası:", err.message);
   }
@@ -885,26 +898,31 @@ export async function processDownloadedDemo(
 
   const reports = analysis.reports || [];
   const session = getSteamSession();
-  const normalizedSessionSteamId = normalizeSteamId(session.steamId);
+  const scannedMetadata = (source === "faceit" ? options.matchMeta : null) || getScannedMatches().find((item) => item.id === matchId || item.fileName === basename(demPath));
+  const normalizedSessionSteamId = normalizeSteamId(source === "faceit" ? scannedMetadata?.userStats?.steamid : session.steamId);
 
   const userReport = normalizedSessionSteamId
     ? reports.find((r) => normalizeSteamId(r.player?.steamid) === normalizedSessionSteamId)
     : null;
   if (!userReport) {
-    throw new Error("Demo içindeki oyuncu SteamID'si aktif Steam oturumuyla eşleşmedi; başka bir oyuncuya ait değerler kullanıcıya atanmadı.");
+    throw new Error("Demo içindeki oyuncu SteamID'si bağlı hesapla eşleşmedi; başka bir oyuncuya ait değerler kullanıcıya atanmadı.");
   }
-
-  const scannedMetadata = getScannedMatches().find((item) => item.id === matchId || item.fileName === basename(demPath));
 
   const header = analysis.header || {};
   const mapName = (header.map_name || customMap || userReport?.map || "de_unknown").replace(/^de_/, "");
+  if (source === "faceit") {
+    if (customMap && customMap !== "unknown" && mapName !== customMap.replace(/^de_/, "")) throw new Error("Demo haritası seçilen FACEIT maçıyla eşleşmiyor.");
+    const reportIds = new Set(reports.map((r) => normalizeSteamId(r.player?.steamid)));
+    const expectedIds = (scannedMetadata?.players || []).map((p) => normalizeSteamId(p.steamid)).filter(Boolean);
+    if (expectedIds.some((id) => !reportIds.has(id))) throw new Error("Demo oyuncuları seçilen FACEIT maçıyla eşleşmiyor. Doğru maçın demosunu yükle.");
+  }
 
   const roundPaths = Array.isArray(userReport.roundPaths) ? userReport.roundPaths : [];
   const measuredUserScore = roundPaths.filter((round) => round.won).length;
   const measuredEnemyScore = roundPaths.filter((round) => !round.won).length;
   const scannedUserScore = Number(scannedMetadata?.score?.userScore);
   const scannedEnemyScore = Number(scannedMetadata?.score?.enemyScore);
-  const hasScannedScore = Number.isFinite(scannedUserScore) && Number.isFinite(scannedEnemyScore);
+  const hasScannedScore = scannedMetadata?.score?.userScore != null && scannedMetadata?.score?.enemyScore != null && Number.isFinite(scannedUserScore) && Number.isFinite(scannedEnemyScore);
   const hasRoundScore = roundPaths.length > 0;
   if (!hasScannedScore && !hasRoundScore) {
     throw new Error("Maç sonucu demo round verisinden veya Steam skor kartından doğrulanamadı.");
@@ -949,6 +967,7 @@ export async function processDownloadedDemo(
   const formattedDate = customFormattedDate || new Date(matchTimestamp).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" });
 
   const newMatchRecord = {
+    ...(source === "faceit" ? scannedMetadata : {}),
     id: matchId,
     source,
     fileName: basename(demPath),
@@ -1022,6 +1041,39 @@ export async function processDownloadedDemo(
 
 // 11. Scan Steam GCPD for Match Summaries (Ranked, Premier, Rekabetçi, Yoldaş)
 let scanRunning = false;
+let steamCookieRenewer = null;
+// Yenilenmiş çerez de reddedilirse sonsuz yenile-tara döngüsüne girilmez.
+let lastAuthRetryAt = 0;
+const COOKIE_RENEW_MARGIN_MS = 6 * 60 * 60 * 1000;
+
+/** QR girişinin yenileme anahtarıyla çerezleri tazeleyen fonksiyonu bağlar. */
+export function setSteamCookieRenewer(renewer) {
+  steamCookieRenewer = typeof renewer === "function" ? renewer : null;
+}
+
+function steamCookieExpiry(value) {
+  const token = decodeURIComponent(String(value || "")).split("||")[1] || "";
+  const payload = token.split(".")[1];
+  if (!payload) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"));
+    return Number.isFinite(data.exp) ? data.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+async function renewSteamCookies(reason) {
+  if (!steamCookieRenewer || !getSteamSession().refreshTokenProtected) return false;
+  try {
+    await steamCookieRenewer();
+    console.log(`[STEAM-GCPD] Steam çerezleri QR oturumundan yenilendi (${reason}).`);
+    return true;
+  } catch (error) {
+    console.warn("[STEAM-GCPD] Steam çerezleri yenilenemedi:", error?.message || error);
+    return false;
+  }
+}
 const steamScanJob = createSteamScanJob(performSteamScan);
 
 export function getSteamScanState() {
@@ -1045,8 +1097,14 @@ async function performSteamScan() {
     };
   }
 
+  // QR ile bağlanan hesapta çerez süresi dolmadan önce sessizce yenilenir.
+  const storedSession = getSteamSession();
+  const expiry = steamCookieExpiry(storedSession.steamLoginSecure);
+  if (storedSession.refreshTokenProtected && expiry && expiry - Date.now() < COOKIE_RENEW_MARGIN_MS) {
+    await renewSteamCookies("süre dolmak üzere");
+  }
   const session = getSteamSession();
-  const previouslyScanned = getScannedMatches();
+  const previouslyScanned = getSteamScannedMatches();
   if (!session.steamLoginSecure) {
     return {
       ok: false,
@@ -1131,6 +1189,13 @@ async function performSteamScan() {
 
     if (successfulModes.size === 0) {
       const authExpired = scanErrors.some((error) => error.code === "STEAM_AUTH_EXPIRED");
+      if (authExpired && session.refreshTokenProtected && Date.now() - lastAuthRetryAt > 10 * 60 * 1000) {
+        lastAuthRetryAt = Date.now();
+        if (await renewSteamCookies("Steam oturumu reddetti")) {
+          setTimeout(() => { void scanSteamGcpdMatches().catch(() => {}); }, 0);
+          return { ok: false, message: "Steam oturumu otomatik yenilendi; tarama yeniden başlatılıyor.", superseded: true };
+        }
+      }
       const timedOut = scanErrors.length > 0 && scanErrors.every((error) => error.code === "STEAM_TIMEOUT");
       const lastError = scanErrors.map((error) => `${error.mode}: ${error.message}`).join(" · ").slice(0, 1000)
         || "Steam’den hiçbir maç geçmişi sekmesi okunamadı.";
@@ -1261,7 +1326,7 @@ export function getActiveDownloadMatchId() {
   return downloadRunningMatchId;
 }
 
-export async function downloadSingleMatch(matchId, replayUrl = "", matchMeta = {}) {
+export async function downloadSingleMatch(matchId, replayUrl = "", matchMeta = {}, options = {}) {
   if (isGamePerformanceModeActive()) {
     steamEvents.emit("download-status", { matchId, status: "waiting", message: "CS2 canlı: indirme maç sonrasına ertelendi." });
     return {
@@ -1277,8 +1342,15 @@ export async function downloadSingleMatch(matchId, replayUrl = "", matchMeta = {
 
   let finalReplayUrl = replayUrl;
   let finalMeta = { ...matchMeta };
+  const isFaceit = String(matchId).startsWith("faceit_");
+  if (isFaceit) {
+    // Only trusted, persisted FACEIT metadata can select a remote resource or player.
+    finalMeta = faceitClient.getMatches().find((m) => m.id === matchId);
+    if (!finalMeta) return { ok: false, retryable: false, message: "FACEIT maçı kayıtlı geçmişte bulunamadı." };
+    finalReplayUrl = finalMeta.replayUrl;
+  }
 
-  if (!finalReplayUrl) {
+  if (!finalReplayUrl && !isFaceit) {
     const scanned = getScannedMatches();
     const found = scanned.find((s) => s.id === matchId);
     if (found) {
@@ -1286,14 +1358,16 @@ export async function downloadSingleMatch(matchId, replayUrl = "", matchMeta = {
       finalMeta = { ...found, ...matchMeta };
     }
   }
+  if (!isFaceit && finalMeta.source === "faceit") finalMeta.source = "steam_gcpd";
 
-  if (!finalReplayUrl) {
+  if (!finalReplayUrl && !isFaceit) {
     return { ok: false, message: "Maçın replay indirme bağlantısı bulunamadı." };
   }
 
   let fileBase;
   try {
-    fileBase = replayFileBase(finalReplayUrl);
+    fileBase = isFaceit ? finalMeta.fileName.replace(/\.dem$/, "") : replayFileBase(finalReplayUrl);
+    if (!/^[a-zA-Z0-9_-]+$/.test(fileBase) && isFaceit) throw new Error("FACEIT demo adı geçersiz.");
   } catch (err) {
     return { ok: false, message: err.message };
   }
@@ -1313,7 +1387,9 @@ export async function downloadSingleMatch(matchId, replayUrl = "", matchMeta = {
     removePartialQuiet(`${targetDem}.part`);
 
     if (!existsSync(targetDem)) {
-      await downloadAndDecompressBz2(finalReplayUrl, targetDem, signal);
+      if (isFaceit && options.uploadedPath) await importFaceitDemo(options.uploadedPath, targetDem, signal);
+      else if (isFaceit) await downloadFaceitDemo(await faceitClient.demoUrl(finalMeta, signal), targetDem, signal);
+      else await downloadAndDecompressBz2(finalReplayUrl, targetDem, signal);
     }
     throwIfCancelled(signal);
 
@@ -1336,7 +1412,7 @@ export async function downloadSingleMatch(matchId, replayUrl = "", matchMeta = {
       finalMeta.timestamp || null,
       finalMeta.formattedDate || null,
       finalMeta.map || null,
-      { signal }
+      { signal, matchMeta: finalMeta }
     );
     steamEvents.emit("download-status", { matchId, status: "ready", message: "Maç indirildi ve tam analiz hazır.", match: processed });
 
@@ -1357,7 +1433,8 @@ export async function downloadSingleMatch(matchId, replayUrl = "", matchMeta = {
     }
     console.error(`[STEAM-GCPD] Tek maç indirme hatası (${fileBase}):`, err.message);
     steamEvents.emit("download-status", { matchId, status: "failed", message: `İndirme veya analiz başarısız: ${err.message}` });
-    return { ok: false, message: `İndirme hatası: ${err.message}` };
+    if (isFaceit && !demoAlreadyExisted) removePartialQuiet(targetDem);
+    return { ok: false, retryable: err.retryable, message: `İndirme hatası: ${err.message}` };
   } finally {
     activeDownloadControllers.delete(matchId);
     downloadRunningMatchId = null;

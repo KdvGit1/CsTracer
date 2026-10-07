@@ -74,7 +74,7 @@ foreach ($module in $companionRuntimeModules) {
 }
 
 # Geliştiriciye özel betikler oyuncu paketine girmemeli
-$excludedLauncherFiles = @("publish-release.ps1", "create-patch.ps1", "create-updater-hotfix.ps1", "download-embedded-ai.ps1", "package-portable.ps1", "sync-version-files.mjs", "verify-and-package.ps1", "package-version.mjs", "check-portable.mjs", "release-receipt.mjs", "install-geometry.ps1", "update-maps.mjs")
+$excludedLauncherFiles = @("publish-release.ps1", "create-patch.ps1", "create-updater-hotfix.ps1", "download-embedded-ai.ps1", "package-portable.ps1", "sync-version-files.mjs", "verify-and-package.ps1", "package-version.mjs", "check-portable.mjs", "release-receipt.mjs", "install-geometry.ps1", "update-maps.mjs", "build-desktop.mjs", "publish-desktop.ps1")
 foreach ($devScript in $excludedLauncherFiles) {
   $devScriptPath = Join-Path $releaseRoot "launcher\$devScript"
   if (Test-Path -LiteralPath $devScriptPath) { Remove-Item -LiteralPath $devScriptPath -Force }
@@ -82,6 +82,7 @@ foreach ($devScript in $excludedLauncherFiles) {
 
 # Dynamically copy ALL root files (*.cmd, *.bat, *.ps1, *.json, *.md, *.png, *.ico, etc.) into portable release
 $excludedRootPatterns = @('^\.env', '\.tsbuildinfo$', 'package-lock\.json$', '^\.git', 'tsconfig\.json$', 'drizzle\.config\.ts$', 'next\.config\.ts$', 'vite\.config\.ts$', 'eslint\.config\.mjs$', 'postcss\.config\.mjs$', '^next-env\.d\.ts$', '^TRACER-Patch-Yayinla\.cmd$', '^TRACER-(Sadece-Test|Test-ve-Paketle)\.cmd$', '^TEST-VE-PAKET\.md$', '^cs-tracker-.*\.png$')
+$excludedRootPatterns += '^(faceit_config|faceit_matches)\.json$'
 Get-ChildItem -LiteralPath $tracerRoot -File | ForEach-Object {
   $fileName = $_.Name
   $shouldExclude = $false
@@ -162,6 +163,8 @@ $requiredPortableFiles = @(
   "companion\match_storage.mjs",
   "companion\recent-matches-compactor.mjs",
   "companion\steam_downloader.mjs",
+  "companion\faceit.mjs",
+  "companion\faceit_demo.mjs",
   "companion\steam_scan_job.mjs",
   "shared\match_dates.mjs",
   "companion\steam_http.mjs",

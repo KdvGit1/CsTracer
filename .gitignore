@@ -49,6 +49,9 @@ yarn-error.log*
 # oyuncu verileri ve oturum bilgileri — ASLA commit edilmemeli
 /data/
 steam_session.json
+faceit_config.json
+faceit_matches.json
+*.dem.gz
 recent_matches.json
 *.dem
 *.dem.bz2

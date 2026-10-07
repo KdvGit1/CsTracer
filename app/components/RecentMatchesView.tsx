@@ -24,6 +24,8 @@ import { MapEmblem, formatMapTitle } from "./MapEmblem";
 import { COMPANION_URL } from "../lib/config";
 import { useToast } from "./Toast";
 import type { PlayerReport } from "../lib/types";
+import { FaceitConnection, type FaceitStatus } from "./FaceitConnection";
+import { SteamQrConnect } from "./SteamQrConnect";
 
 export interface RecentMatchAnalysis {
   reports?: PlayerReport[];
@@ -80,6 +82,7 @@ export interface ScannedMatchItem {
   demoAvailable?: boolean;
   demoPath?: string;
   fullAnalysis?: RecentMatchAnalysis;
+  faceitUrl?: string;
 }
 
 interface RecentMatchesViewProps {
@@ -174,6 +177,11 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
   const hasSession = steamSnapshot?.hasSession ?? savedHasSession;
   const steamConnection = steamSnapshot?.connection || savedSteamConnection;
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [faceitSettingsOpen, setFaceitSettingsOpen] = useState(false);
+  const [faceit, setFaceit] = useState<FaceitStatus | null>(null);
+  const [uploadingId, setUploadingId] = useState<string | null>(null);
+  const faceitFileInput = useRef<HTMLInputElement>(null);
+  const faceitUploadMatch = useRef<ScannedMatchItem | null>(null);
   const [cookieInput, setCookieInput] = useState("");
   const [sessionidInput, setSessionidInput] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
@@ -252,8 +260,10 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
           connection?: SteamConnection;
           downloadQueue?: DownloadQueueState;
           historyStorage?: HistoryStorageState;
+          faceit?: FaceitStatus;
         };
         setDownloadedMatches(data.matches || []);
+        setFaceit(data.faceit || null);
         if (Array.isArray(data.scannedMatches)) {
           setScannedMatches(data.scannedMatches);
         }
@@ -282,6 +292,31 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
     }
     return false;
   }, [applyDownloadQueue]);
+
+  useEffect(() => {
+    if (!faceit?.configured) return;
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void fetchMatches(true); }, faceit.scan.running ? 1500 : 8000);
+    return () => window.clearInterval(timer);
+  }, [faceit?.configured, faceit?.scan.running, fetchMatches]);
+
+  async function uploadFaceitDemo(file?: File) {
+    const match = faceitUploadMatch.current;
+    if (!file || !match) return;
+    if (file.size > 800 * 1024 * 1024) { toast.error("Demo 800 MB sınırını aşıyor."); return; }
+    setUploadingId(match.id);
+    setStatusMessage("FACEIT demosu yükleniyor ve analiz ediliyor…");
+    try {
+      const response = await fetch(`${COMPANION_URL}/faceit/matches/${encodeURIComponent(match.id)}/demo`, { method: "POST",
+        headers: { "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(file.name) }, body: file,
+        signal: AbortSignal.timeout(10 * 60 * 1000) });
+      const result = await response.json() as { error?: string; analysis?: RecentMatchAnalysis; match?: ScannedMatchItem };
+      if (!response.ok) throw new Error(result.error || "FACEIT demo analizi başarısız.");
+      await fetchMatches(true);
+      setStatusMessage("FACEIT analizi hazır ve maç geçmişine kaydedildi.");
+      if (result.analysis) onSelectAnalysis(result.analysis, result.match || match);
+    } catch (error) { const message = error instanceof Error ? error.message : "Demo yüklenemedi."; setStatusMessage(message); toast.error(message); }
+    finally { setUploadingId(null); if (faceitFileInput.current) faceitFileInput.current.value = ""; }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -334,20 +369,29 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
     scanRequestBusy.current = true;
     try {
       setScanStarting(true);
-      const res = await fetch(`${COMPANION_URL}/steam/scan`, {
+      const requests = await Promise.allSettled([
+        ...(faceit?.configured ? [fetch(`${COMPANION_URL}/faceit/scan`, { method: "POST", signal: AbortSignal.timeout(3000) }).then(async (response) => {
+          if (!response.ok) throw new Error("FACEIT taraması başlatılamadı.");
+          setFaceit(await response.json() as FaceitStatus);
+        })] : []),
+        // A freshly saved Steam session is not in this render's state yet.
+        ...(hasSession || !isManual ? [fetch(`${COMPANION_URL}/steam/scan`, {
         method: "POST",
         signal: AbortSignal.timeout(3000),
-      });
+      }).then(async (res) => {
       if (!res.ok) throw new Error("Yerel tarama servisi yanıt vermedi.");
-      setStatusMessage("Tarama arka planda başladı. Beklemeden maçlarını açabilir veya indirme sırasına ekleyebilirsin.");
       acceptSteamStatus(await res.json() as SteamSnapshot);
+      })] : []),
+      ]);
+      if (requests.length && requests.every((r) => r.status === "rejected")) throw new Error("Maç taraması başlatılamadı.");
+      setStatusMessage("Tarama arka planda başladı. Beklemeden maçlarını açabilir veya indirme sırasına ekleyebilirsin.");
     } catch (err: unknown) {
       if (isManual) setStatusMessage(`Yerel servise tarama isteği iletilemedi. Çerezi değiştirme; bağlantı durumunu kontrol et. ${err instanceof Error ? err.message : ""}`);
     } finally {
       scanRequestBusy.current = false;
       setScanStarting(false);
     }
-  }, [acceptSteamStatus]);
+  }, [acceptSteamStatus, faceit, hasSession]);
 
   useEffect(() => {
     if (!steamSnapshot) return;
@@ -553,6 +597,7 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
 
   return (
     <section className="workspace recent-matches-container">
+      <input ref={faceitFileInput} type="file" accept=".dem,.gz" hidden onChange={(e) => void uploadFaceitDemo(e.target.files?.[0])} />
       {/* Header */}
       <header className="recent-matches-header">
         <div>
@@ -577,7 +622,7 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
           </div>
           <h1 className="recent-title">Son Maçlarım</h1>
           <p className="recent-subtitle">
-            Maçını bul, indirme sırasına ekle ve katkını incele. Steam’e ulaşılamasa da kayıtlı analizlerin burada kalır.
+            Steam ve FACEIT maçlarını tarih sırasıyla bul, analiz et ve katkını incele. Kayıtlı analizlerin burada kalır.
           </p>
         </div>
 
@@ -593,13 +638,15 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
 
           <button
             className={`sync-refresh-btn ${scanning ? "loading" : ""}`}
-            onClick={() => hasSession ? void triggerScan(true) : setSettingsOpen(true)}
-            disabled={scanning}
-            title="Steam'den tüm modlardaki yeni maçlarınızı tarayın"
+            onClick={() => hasSession || faceit?.configured ? void triggerScan(true) : setSettingsOpen(true)}
+            disabled={scanning || faceit?.scan.running}
+            title="Bağlı Steam ve FACEIT hesaplarının yeni maçlarını tara"
           >
             <IconRefresh size={14} className={scanning ? "spin-icon" : ""} />
-            <span>{scanning ? "Taranıyor..." : "Şimdi Tara"}</span>
+            <span>{scanning || faceit?.scan.running ? "Taranıyor..." : "Şimdi Tara"}</span>
           </button>
+
+          <button className="settings-toggle-btn" onClick={() => setFaceitSettingsOpen(true)}>FACEIT Bağlantısı</button>
 
           <button
             className="settings-toggle-btn"
@@ -657,6 +704,7 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
 
       {(downloadQueue.activeMatchId || downloadQueue.queuedMatchIds.length > 0) && <div className="library-queue" role="status"><IconDownload size={18} /><div><b>{downloadQueue.activeMatchId ? `${formatMapTitle(allDisplayMatches.find((m) => m.id === downloadQueue.activeMatchId)?.map || "CS2")} · ${downloadQueue.items?.find((item) => item.matchId === downloadQueue.activeMatchId)?.status === "analyzing" ? "Analiz ediliyor" : "İndiriliyor"}` : "Sıra hazırlanıyor"}</b><span>{downloadQueue.queuedMatchIds.length} maç sırada · işlemler tek tek yürütülür</span></div><small>{formatSeconds(downloadElapsed)}</small></div>}
 
+      {faceit?.configured && <div className="faceit-status" role="status"><b>FACEIT · {faceit.nickname}</b><span>{faceit.scan.running ? "Maçlar taranıyor…" : faceit.scan.message}</span><small>{faceit.autoScanEnabled ? "Otomatik tarama: 5 dk" : "Otomatik tarama kapalı"}{!faceit.hasDownloadToken ? " · Analiz için maç kartından demo yükle" : ""}</small></div>}
       {/* Alert / Status Bar */}
       {visibleStatusMessage && (
         <div className="sync-status-alert">
@@ -694,12 +742,12 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
               : "Henüz maç bulunamadı"}
           </h3>
           <p>
-            {filtersActive ? "Farklı bir oyuncu, harita veya sonuç dene. Filtreler hiçbir kaydı silmez." : hasSession
-              ? "Steam bilgilerin kayıtlı. 'Şimdi Tara' ile geçmişi kontrol edebilirsin; bağlantı durumunu yukarıda görebilirsin."
-              : "Maçlarını bulmak için sağ üstteki 'Steam Bağlantısı' düğmesinden oturumunu bağla."}
+            {filtersActive ? "Farklı bir oyuncu, harita veya sonuç dene. Filtreler hiçbir kaydı silmez." : hasSession || faceit?.configured
+              ? "Bağlantın kayıtlı. Şimdi Tara ile Steam ve FACEIT geçmişini kontrol edebilirsin."
+              : "Maçlarını bulmak için sağ üstteki Steam Bağlantısı veya FACEIT Bağlantısı düğmesinden hesabını bağla."}
           </p>
           <div className="empty-actions">
-            {filtersActive ? <button className="primary-btn" onClick={resetFilters}>Filtreleri temizle</button> : hasSession ? (
+            {filtersActive ? <button className="primary-btn" onClick={resetFilters}>Filtreleri temizle</button> : hasSession || faceit?.configured ? (
               <button className="primary-btn" onClick={() => triggerScan(true)} disabled={scanning}>
                 <IconZap size={14} style={{ marginRight: "6px" }} /> Maçlarımı Şimdi Tara
               </button>
@@ -779,7 +827,7 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
                     ) : (
                       <>
                         <IconCloud size={11} style={{ marginRight: "4px" }} />
-                        VALVE SUNUCUSU
+                        {match.source === "faceit" ? "FACEIT" : "VALVE SUNUCUSU"}
                       </>
                     )}
                   </span>
@@ -817,7 +865,7 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
                   <div className="stat-box">
                     <span className="stat-label">K / D / A</span>
                     <span className="stat-val">
-                      {match.userStats.kills}/{match.userStats.deaths}/{match.userStats.assists}
+                      {formatMeasuredNumber(match.userStats.kills, 0)}/{formatMeasuredNumber(match.userStats.deaths, 0)}/{formatMeasuredNumber(match.userStats.assists, 0)}
                     </span>
                   </div>
 
@@ -920,17 +968,22 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
                     ) : (
                       <>
                         <IconDownload size={14} />
-                        <span>{match.replayUrl ? "Sıraya Ekle & Analiz Et" : "Steam replay bağlantısı yok"}</span>
+                        <span>{match.replayUrl ? "Sıraya Ekle & Analiz Et" : match.source === "faceit" ? "Otomatik indirme hazır değil · Demo yükleyebilirsin" : "Steam replay bağlantısı yok"}</span>
                       </>
                     )}
                   </button>
                 )}
+                {match.source === "faceit" && !isDownloaded && <div className="faceit-match-actions">
+                  <a href={match.faceitUrl} target="_blank" rel="noreferrer">Maç Odası · Demo İndir</a>
+                  <button className="settings-toggle-btn" disabled={Boolean(uploadingId || downloadingId || downloadQueue.queuedMatchIds.length)} onClick={(e) => { e.stopPropagation(); faceitUploadMatch.current = match; faceitFileInput.current?.click(); }}>{uploadingId === match.id ? "Demo analiz ediliyor…" : "Demo Yükle ve Analiz Et"}</button>
+                </div>}
               </div>
             );
           })}
         </div>
       )}
 
+      {faceitSettingsOpen && <FaceitConnection status={faceit} onClose={() => setFaceitSettingsOpen(false)} onSaved={() => void fetchMatches(true)} />}
       {/* Steam Settings Modal */}
       {settingsOpen && (
         <div className="settings-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSettingsOpen(false); }}>
@@ -938,21 +991,42 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
             <div className="modal-head">
               <h3 id="steam-settings-title">
                 <IconSettings size={18} style={{ marginRight: "8px", verticalAlign: "middle" }} />
-                Steam Maç Geçmişi Bağlantısı
+                Steam Hesabını Bağla
               </h3>
               <button type="button" className="close-modal-btn" onClick={() => setSettingsOpen(false)} aria-label="Steam bağlantı ayarlarını kapat">
                 <IconClose size={16} />
               </button>
             </div>
 
+            <SteamQrConnect onConnected={() => {
+              setHasSession(true);
+              setSteamConnection({ state: "unverified", message: "Steam hesabın QR ile bağlandı; maç geçmişin taranıyor." });
+              setStatusMessage("Steam hesabın bağlandı. Maç geçmişin arka planda taranıyor.");
+              toast.success("Steam hesabın bağlandı.");
+              window.setTimeout(() => setSettingsOpen(false), 1200);
+            }} />
+
             <form onSubmit={handleSaveSession} className="settings-form">
+              <div className="form-group checkbox-row" style={{ marginTop: "10px", display: "flex", alignItems: "center", gap: "8px" }}>
+                <input
+                  type="checkbox"
+                  id="autoScanToggleQuick"
+                  checked={autoScanEnabled}
+                  onChange={(e) => setAutoScanEnabled(e.target.checked)}
+                />
+                <label htmlFor="autoScanToggleQuick" style={{ fontSize: "12.5px", color: "#e2e8f0", cursor: "pointer", fontWeight: 600 }}>
+                  Yeni maçları her 5 dakikada bir otomatik ara
+                </label>
+              </div>
+              <details className="steam-advanced-login">
+                <summary>Gelişmiş: tarayıcı çereziyle bağlan</summary>
               <div className="form-section">
                 <h4>
                   <IconLock size={15} style={{ marginRight: "6px", verticalAlign: "middle" }} />
-                  Steam Maç Geçmişini Bağlama (1 Dakika)
+                  Çerezle bağlanma (QR kullanamıyorsan)
                 </h4>
                 <p className="form-tip">
-                  Premier, Ranked Rekabetçi, Rekabetçi ve Yoldaş geçmişinizin tamamını tarayabilmek için tarayıcınızdaki iki Steam oturum değerini girin. Şifreniz istenmez ve kaydedilmez.
+                  Tarayıcındaki iki Steam oturum değerini girebilirsin. Bu yöntemde çerezin süresi dolunca yeniden girmen gerekir; QR girişi bunu otomatik yeniler.
                 </p>
 
                 <p className="form-tip" style={{ borderColor: "rgba(96,165,250,.35)", color: "#bfdbfe" }}>
@@ -969,7 +1043,6 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
                     placeholder={hasSession ? "Kayıtlı çerez korunacak" : "Çerez değeri veya tam Cookie satırı"}
                     value={cookieInput}
                     onChange={(e) => setCookieInput(e.target.value)}
-                    required={!hasSession}
                   />
                 </div>
 
@@ -984,18 +1057,6 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
                   />
                 </div>
 
-                <div className="form-group checkbox-row" style={{ marginTop: "10px", display: "flex", alignItems: "center", gap: "8px" }}>
-                  <input
-                    type="checkbox"
-                    id="autoScanToggle"
-                    checked={autoScanEnabled}
-                    onChange={(e) => setAutoScanEnabled(e.target.checked)}
-                  />
-                  <label htmlFor="autoScanToggle" style={{ fontSize: "12.5px", color: "#e2e8f0", cursor: "pointer", fontWeight: 600 }}>
-                    Her 5 dakikada bir otomatik arka plan taraması yap
-                  </label>
-                </div>
-
                 <div style={{ marginTop: "12px", background: "rgba(255,255,255,0.03)", padding: "10px", borderRadius: "6px", fontSize: "11.5px", color: "#94a3b8", lineHeight: "1.5" }}>
                   <IconLightbulb size={13} style={{ marginRight: "4px", verticalAlign: "middle", color: "#f4c666" }} />
                   <b>Çerezi Nasıl Alırsınız?</b><br />
@@ -1006,13 +1067,14 @@ export function RecentMatchesView({ onSelectAnalysis }: RecentMatchesViewProps) 
                   5. Önce bağlantıdaki sayfada maçlarınızı görebildiğinizi doğrulayın. Sayfa tarayıcıda da açılmıyorsa sorun çerez değil; Steam erişimi, VPN/DNS veya güvenlik duvarıdır.
                 </div>
               </div>
+              </details>
 
               <div className="modal-foot">
                 <button type="button" className="ghost-btn" onClick={() => setSettingsOpen(false)}>
                   İptal
                 </button>
                 <button type="submit" className="primary-btn" disabled={savingSettings}>
-                  {savingSettings ? "Kaydediliyor..." : "Kaydet · Arka Planda Tara"}
+                  {savingSettings ? "Kaydediliyor..." : hasSession ? "Ayarları kaydet" : "Çerezle bağlan"}
                 </button>
               </div>
             </form>

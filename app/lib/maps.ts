@@ -1,4 +1,4 @@
-import radarManifest from "../radar-manifest.json";
+import radarManifest from "../../shared/radar-manifest.json";
 export function normalizeMapKey(mapName?: string): string {
   if (!mapName) return "unknown";
   const clean = mapName.toLowerCase().replace(/\\/g, "/").replace(/^.*\//, "").replace(/\.(vpk|bsp)$/, "").trim();

@@ -74,7 +74,105 @@ const CONFIGS = {
   },
 };
 
-const GENERIC_LABELS = { office: "Office", italy: "Italy", cache: "Cache", cobblestone: "Cobblestone", thera: "Thera", mills: "Mills", assembly: "Assembly", memento: "Memento", poolday: "Pool Day", baggage: "Baggage", shoots: "Shoots" };
+// Demo `last_place_name` bölgelerini saldırı koridoruna ayırır. Rota keşfi ve
+// rotasyon ölçümü bu eşlemeyi kullanır; listede olmayan bölgeler nötr kalır.
+const LANES = {
+  inferno: {
+    A: ["apartments", "balcony", "pit", "graveyard", "library", "arch", "quad", "boiler", "short", "patio", "a site", "bombsite a"],
+    B: ["banana", "construction", "coffins", "dark", "new box", "fountain", "b site", "bombsite b", "sandbags", "car"],
+    mid: ["second mid", "top mid", "lower mid", "middle", "mid", "underpass", "bridge", "kitchen", "deck"],
+    ct: ["ct spawn", "ruins"],
+    t: ["t spawn", "tramp", "t ramp", "back alley", "alley", "upstairs"],
+  },
+  mirage: {
+    A: ["palace", "a ramp", "tetris", "jungle", "stairs", "firebox", "ticket", "sandwich", "a site", "bombsite a"],
+    B: ["apartments", "market", "kitchen", "bench", "van", "b site", "bombsite b", "b short", "shop"],
+    mid: ["middle", "top mid", "top of mid", "connector", "window", "catwalk", "underpass", "ladder", "short"],
+    ct: ["ct spawn"],
+    t: ["t spawn", "tramp", "t ramp"],
+  },
+  dust2: {
+    A: ["a long", "long doors", "outside long", "pit", "a short", "catwalk", "a ramp", "extended a", "goose", "under a", "a site", "bombsite a"],
+    B: ["upper tunnels", "outside tunnel", "tunnel stairs", "tüneller", "b doors", "bdoors", "window", "hole", "b site", "bombsite b"],
+    mid: ["middle", "mid doors", "top mid", "lower tunnels", "xbox", "mid"],
+    ct: ["ct spawn"],
+    t: ["t spawn", "tramp", "t ramp", "side"],
+  },
+  nuke: {
+    A: ["hut", "squeaky", "heaven", "rafters", "hell", "a site", "bombsite a", "mini", "roof"],
+    B: ["ramp", "secret", "decon", "vents", "b site", "bombsite b", "tüneller", "control"],
+    mid: ["lobby", "outside", "garage", "silo", "trophy", "vending"],
+    ct: ["ct spawn"],
+    t: ["t spawn"],
+  },
+  ancient: {
+    A: ["a main", "donut", "temple", "a long", "a site", "bombsite a"],
+    B: ["b main", "cave", "lane", "pillars", "b site", "bombsite b"],
+    mid: ["middle", "mid", "elbow", "house"],
+    ct: ["ct spawn"],
+    t: ["t spawn"],
+  },
+  anubis: {
+    A: ["canal", "walkway", "heaven", "a main", "a site", "bombsite a"],
+    B: ["main", "bricks", "backof b", "back of b", "pillar", "b site", "bombsite b"],
+    mid: ["middle", "mid doors", "bridge", "connector", "water", "street"],
+    ct: ["ct spawn", "ctside upper"],
+    t: ["t spawn", "tside upper", "tstairs"],
+  },
+  overpass: {
+    A: ["bathrooms", "a long", "long", "bank", "truck", "a site", "bombsite a"],
+    B: ["water", "short", "monster", "heaven", "pillar", "b site", "bombsite b"],
+    mid: ["connector", "fountain", "playground", "party"],
+    ct: ["ct spawn"],
+    t: ["t spawn"],
+  },
+  train: {
+    A: ["ivy", "a main", "popdog", "a site", "bombsite a", "ladder room"],
+    B: ["b halls", "upper", "lower", "b site", "bombsite b"],
+    mid: ["connector", "alley"],
+    ct: ["ct spawn"],
+    t: ["t spawn"],
+  },
+  vertigo: {
+    A: ["a ramp", "sandbags", "a site", "bombsite a"],
+    B: ["stairs", "b site", "bombsite b", "b main"],
+    mid: ["mid", "middle", "elevator"],
+    ct: ["ct spawn"],
+    t: ["t spawn"],
+  },
+};
+
+function normalizedZone(zone) {
+  return String(zone || "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+export function siteOfZone(zone) {
+  const value = normalizedZone(zone);
+  if (/\ba site\b|bombsite ?a\b/.test(value)) return "A";
+  if (/\bb site\b|bombsite ?b\b/.test(value)) return "B";
+  return null;
+}
+
+export function zoneLane(mapName, zone) {
+  const value = normalizedZone(zone);
+  if (!value || value === "bilinmeyen bölge") return null;
+  const site = siteOfZone(value);
+  if (site) return site;
+  const lanes = LANES[normalizeMapName(mapName)];
+  if (lanes) {
+    // Uzun anahtar kelime önce eşleşir: "second mid" → mid, "b site" → B.
+    const entries = Object.entries(lanes)
+      .flatMap(([lane, keywords]) => keywords.map((keyword) => [lane, keyword]))
+      .sort((left, right) => right[1].length - left[1].length);
+    for (const [lane, keyword] of entries) {
+      if (value === keyword || value.includes(keyword)) return lane;
+    }
+  }
+  if (/spawn/.test(value)) return /^t\b|\bt ?spawn/.test(value) ? "t" : "ct";
+  return null;
+}
+
+const GENERIC_LABELS ={ office: "Office", italy: "Italy", cache: "Cache", cobblestone: "Cobblestone", thera: "Thera", mills: "Mills", assembly: "Assembly", memento: "Memento", poolday: "Pool Day", baggage: "Baggage", shoots: "Shoots" };
 
 function genericConfig(map) {
   const label = GENERIC_LABELS[map] || map.replace(/(^|\s)\S/g, (letter) => letter.toUpperCase());

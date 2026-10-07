@@ -179,6 +179,38 @@ export type PlayerReport = {
   sprayStats?: SprayStats; crosshairStats?: CrosshairStats; duelStats?: DuelStats; duelAnalyst?: DuelAnalystData; economyStats?: EconomyStats;
   roundPaths?: RoundPath[]; routeStats?: RouteStat[];
   recommendations: Recommendation[];
+  tSide?: TSideSummary;
+};
+export type TSideStatus = "good" | "watch" | "problem" | "nodata";
+export type TSideCard = {
+  id: string; order: number; title: string; videoRule: string; status: TSideStatus;
+  value: string; detail: string; evidence: string; action: string; sample: number;
+};
+export type TSideSummary = {
+  method: string; scope: "player" | "team"; tRounds: number; tWinRate: number | null; matches: number;
+  score: number | null; priorities: string[]; cards: TSideCard[];
+};
+export type TeamTSideSummary = TSideSummary & {
+  matchesWithTimeline: number;
+  players: Array<{ player: { steamid: string; name: string }; tRounds: number; score: number | null; cards: Array<{ id: string; status: TSideStatus; value: string }> }>;
+};
+export type TacticalMarker = { zone: string; x: number; y: number; lane?: string | null; threat?: boolean; post?: boolean; exact?: boolean; share?: number };
+export type TacticalPhase = {
+  id: string; label: string; window: [number, number]; text: string; markers: TacticalMarker[];
+  assignments: Array<{ playerName: string; role: string; text: string }>;
+};
+export type TacticalHold = { zone: string; lane: string | null; share: number; avgPlayers: number; x: number; y: number; kills: number };
+export type TacticalSite = {
+  site: "A" | "B"; samples: number; allHits: number; winRate: number | null; adjustedWinRate: number; avgCtSetup: number | null;
+  hitSecond: number | null; route: Array<{ zone: string; share: number; avgSec: number | null; x?: number; y?: number }>;
+  holds: TacticalHold[]; danger: Array<{ zone: string; kills: number; x: number; y: number }>;
+  plant: { x: number; y: number; exact: boolean; samples: number } | null;
+  postPlant: Array<{ zone: string; count: number; x: number; y: number }>;
+};
+export type TacticalMap = {
+  map: string; matches: number; holdRounds: number; holds: TacticalHold[];
+  dangerSpots: Array<{ zone: string; kills: number; early: number; x: number; y: number }>;
+  sites: { A: TacticalSite; B: TacticalSite };
 };
 export type ErrorSeverity = "critical" | "high" | "moderate" | "minor" | "info" | "strong";
 export type CoachRule = { id: string; area: string; title: string; target: string; rationale: string; caveat: string };

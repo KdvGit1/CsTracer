@@ -12,6 +12,7 @@ import {
   IconRefresh,
 } from "./NavIcons";
 import { APP_VERSION, COMPANION_URL } from "../lib/config";
+import { desktopBridge } from "../lib/desktop";
 
 export interface UpdateInfo {
   hasUpdate: boolean;
@@ -27,6 +28,10 @@ export interface UpdateInfo {
   expectedSha256?: string;
   htmlUrl?: string;
   message?: string;
+  error?: string;
+  // Kurulu masaüstü uygulamasında Velopack güncellemesi.
+  desktop?: boolean;
+  downloaded?: boolean;
 }
 
 interface UpdateModalProps {
@@ -50,6 +55,7 @@ export default function UpdateModal({
   const [customRepo, setCustomRepo] = useState("");
   const [showConfig, setShowConfig] = useState(false);
   const [savingRepo, setSavingRepo] = useState(false);
+  const [progress, setProgress] = useState<number | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -65,6 +71,22 @@ export default function UpdateModal({
   const handleApplyUpdate = async () => {
     setUpdating(true);
     setUpdateError("");
+    const desktop = updateInfo?.desktop ? desktopBridge() : null;
+    if (desktop) {
+      // Velopack indirir, uygulamayı kapatır, güncellemeyi uygular ve yeniden açar.
+      const unsubscribe = desktop.onUpdateProgress((percent) => setProgress(percent));
+      try {
+        const result = await desktop.applyUpdate();
+        if (result.ok) setUpdateSuccess(true);
+        else setUpdateError(result.error || "Güncelleme uygulanamadı.");
+      } catch (err: unknown) {
+        setUpdateError(`Hata: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        unsubscribe();
+        setUpdating(false);
+      }
+      return;
+    }
     try {
       const res = await fetch(`${COMPANION_URL}/update/apply`, {
         method: "POST",
@@ -113,7 +135,8 @@ export default function UpdateModal({
   };
 
   const hasNew = Boolean(updateInfo?.hasUpdate);
-  const canApplyUpdate = hasNew && Boolean(updateInfo?.patchUrl);
+  const isDesktop = Boolean(updateInfo?.desktop);
+  const canApplyUpdate = hasNew && (isDesktop || Boolean(updateInfo?.patchUrl));
   const repoConfigured = Boolean(updateInfo?.configured);
 
   return (
@@ -145,8 +168,8 @@ export default function UpdateModal({
           <div className="update-success-box">
             <span className="success-icon"><IconCheck size={24} /></span>
             <div>
-              <b>Yeni dosyalar yüklendi!</b>
-              <p>TRACER 2 saniye içinde kendini otomatik yenileyecek...</p>
+              <b>{isDesktop ? "Güncelleme kuruluyor" : "Yeni dosyalar yüklendi!"}</b>
+              <p>{isDesktop ? "TRACER kapanıp yeni sürümle birkaç saniye içinde yeniden açılacak." : "TRACER 2 saniye içinde kendini otomatik yenileyecek..."}</p>
             </div>
           </div>
         ) : (
@@ -191,6 +214,13 @@ export default function UpdateModal({
               </div>
             )}
 
+            {updateInfo?.error && !updateError && (
+              <div className="update-error-box">
+                <IconWarning size={16} />
+                <span>{updateInfo.error}</span>
+              </div>
+            )}
+
             {updateError && (
               <div className="update-error-box">
                 <IconWarning size={16} />
@@ -205,7 +235,7 @@ export default function UpdateModal({
               </div>
             )}
 
-            <div className="update-config-section">
+            {!isDesktop && <div className="update-config-section">
               {!showConfig ? (
                 <button
                   className="ghost-btn config-toggle-btn"
@@ -236,7 +266,7 @@ export default function UpdateModal({
                   </button>
                 </div>
               )}
-            </div>
+            </div>}
 
             <div className="update-actions">
               {hasNew ? (
@@ -248,7 +278,11 @@ export default function UpdateModal({
                   <IconSparkles size={14} style={{ marginRight: "6px" }} />
                   <span>
                     {updating
-                      ? "Yama İndiriliyor & Uygulanıyor..."
+                      ? isDesktop
+                        ? `Güncelleme indiriliyor${progress !== null ? ` · %${Math.round(progress)}` : "…"}`
+                        : "Yama İndiriliyor & Uygulanıyor..."
+                      : isDesktop
+                        ? updateInfo?.downloaded ? "Yeniden başlat ve güncelle" : "Şimdi güncelle"
                       : canApplyUpdate
                         ? "1-Tıkla Şimdi Güncelle"
                         : "Yama Dosyası Bekleniyor"}

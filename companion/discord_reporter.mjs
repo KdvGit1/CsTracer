@@ -624,13 +624,30 @@ export class DiscordReporter {
     }
   }
 
-  async sendMessage(message, image = null) {
+  isReady() {
+    try {
+      validateEnabledConfig(this.config);
+      return this.config.enabled;
+    } catch {
+      return false;
+    }
+  }
+
+  // Takım koçu gibi kuyruk dışı gönderimler: yeni mesaj atar ya da editMessageId
+  // verilirse aynı mesajı düzenler. Discord mesaj nesnesini döndürür.
+  async sendLiveMessage(message, { image = null, imageName = REPORT_IMAGE_NAME, editMessageId = "" } = {}) {
+    if (!this.isReady()) throw new Error("Discord bağlantısı kapalı. Bildirimler > Depolama ve Otomasyon ekranından webhook ekleyip gönderimi aç.");
+    return this.sendMessage(message, image, { imageName, editMessageId: normalizeSnowflake(editMessageId) });
+  }
+
+  async sendMessage(message, image = null, { imageName = REPORT_IMAGE_NAME, editMessageId = "" } = {}) {
     const webhook = this.config.mode === "webhook";
-    const url = webhook
-      ? new URL(normalizeWebhookUrl(this.config.webhookUrl))
-      : new URL(`https://discord.com/api/v${DISCORD_API_VERSION}/channels/${normalizeSnowflake(this.config.channelId)}/messages`);
+    const base = webhook
+      ? normalizeWebhookUrl(this.config.webhookUrl)
+      : `https://discord.com/api/v${DISCORD_API_VERSION}/channels/${normalizeSnowflake(this.config.channelId)}/messages`;
+    const url = new URL(editMessageId ? `${base}/messages/${editMessageId}` : base);
     if (webhook) {
-      url.searchParams.set("wait", "true");
+      if (!editMessageId) url.searchParams.set("wait", "true");
       if (this.config.threadId) url.searchParams.set("thread_id", this.config.threadId);
     }
     const headers = { "User-Agent": "TRACER-CS2/DiscordReporter" };
@@ -641,7 +658,7 @@ export class DiscordReporter {
     if (image) {
       const form = new FormData();
       form.append("payload_json", JSON.stringify(requestMessage));
-      form.append("files[0]", new Blob([image], { type: "image/png" }), REPORT_IMAGE_NAME);
+      form.append("files[0]", new Blob([image], { type: "image/png" }), imageName);
       body = form;
     } else {
       headers["Content-Type"] = "application/json";
@@ -650,7 +667,7 @@ export class DiscordReporter {
     let response;
     try {
       response = await this.fetchImpl(url, {
-        method: "POST",
+        method: editMessageId ? "PATCH" : "POST",
         headers,
         body,
         redirect: "error",

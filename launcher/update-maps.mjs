@@ -30,6 +30,6 @@ for (const [name, entry] of Object.entries(catalog.maps || {})) {
 }
 if (!manifest.de_cache || !manifest.de_mirage) throw new Error('Incomplete radar catalog');
 await writeFile(new URL('public/maps/available.json', root), JSON.stringify(catalog, null, 2) + '\n');
-await writeFile(new URL('app/radar-manifest.json', root), JSON.stringify(manifest, null, 2) + '\n');
+await writeFile(new URL('shared/radar-manifest.json', root), JSON.stringify(manifest, null, 2) + '\n');
 await writeFile(new URL('public/maps/SOURCE.txt', root), `Map assets and overview data belong to Valve.\nSource: ${source}\nDownloaded: ${new Date().toISOString()}\nRotation/zoom in overview files configure the in-game HUD, not the north-up radar transform.\n`);
-console.log(`${Object.keys(manifest).length} radar maps updated: ${fileURLToPath(new URL('app/radar-manifest.json', root))}`);
+console.log(`${Object.keys(manifest).length} radar maps updated: ${fileURLToPath(new URL('shared/radar-manifest.json', root))}`);
