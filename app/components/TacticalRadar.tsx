@@ -18,6 +18,8 @@ export function TacticalRadar({
   activePhase = -1,
   self = null,
   showHolds = true,
+  playerPaths = [],
+  utility = [],
 }: {
   mapName: string;
   holds?: TacticalHold[];
@@ -25,6 +27,8 @@ export function TacticalRadar({
   activePhase?: number;
   self?: { x: number; y: number; alive?: boolean } | null;
   showHolds?: boolean;
+  playerPaths?: Array<{ name: string; color: string; points: Array<{ x: number; y: number }> }>;
+  utility?: Array<{ kind: string; x: number; y: number; label: string; thrower: string; time: number }>;
 }) {
   const map = radarMapFor(mapName);
   if (!map) return <div className="tactical-radar unavailable">Bu harita için radar kalibrasyonu yok.</div>;
@@ -55,6 +59,15 @@ export function TacticalRadar({
             <path d="M0,0 L6,3 L0,6 z" fill="currentColor" />
           </marker>
         </defs>
+        {playerPaths.map((path, pathIndex) => {
+          const points = path.points.map((point) => project(point.x, point.y, map)).filter((point): point is Point => Boolean(point));
+          if (points.length < 2) return null;
+          const offset = (pathIndex - (playerPaths.length - 1) / 2) * 0.35;
+          return (
+            <polyline key={`player-${path.name}`} points={points.map((point) => `${point.left + offset},${point.top + offset}`).join(" ")}
+              className="player-path" style={{ stroke: path.color }} markerEnd="url(#tactical-arrow)" />
+          );
+        })}
         {routePoints.slice(1).map((item, index) => {
           const from = routePoints[index].point as Point;
           const to = item.point as Point;
@@ -88,6 +101,22 @@ export function TacticalRadar({
           </span>
         );
       }))}
+      {utility.map((item, index) => {
+        const point = project(item.x, item.y, map);
+        if (!point) return null;
+        return (
+          <span key={`utility-${index}`} className={`utility-marker ${item.kind}`} style={{ left: `${point.left}%`, top: `${point.top}%` }} title={`${item.time}. sn · ${item.label} · ${item.thrower}`}>
+            <b>{item.kind === "smoke" ? "S" : item.kind === "molotov" ? "M" : item.kind === "flash" ? "F" : "H"}</b>
+            <small>{item.time} sn · {item.thrower}</small>
+          </span>
+        );
+      })}
+      {playerPaths.map((path, pathIndex) => {
+        const last = path.points.at(-1);
+        const point = last ? project(last.x, last.y, map) : null;
+        if (!point) return null;
+        return <span key={`player-end-${path.name}`} className="player-end" style={{ left: `${point.left}%`, top: `${point.top}%`, background: path.color }} title={path.name}>{pathIndex + 1}</span>;
+      })}
       {selfPoint && <span className={`self-marker ${self?.alive === false ? "dead" : ""}`} style={{ left: `${selfPoint.left}%`, top: `${selfPoint.top}%` }} title="Senin konumun" />}
     </div>
   );

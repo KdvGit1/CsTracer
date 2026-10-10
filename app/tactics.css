@@ -235,3 +235,24 @@
 .strat-utility b { color: var(--ink); }
 .strat-timing { margin: 0; padding: 8px 10px; border-radius: 6px; background: #172010; color: #cfe29a; font-size: 12px; }
 @media (max-width: 1180px) { .strat-layout, .strat-body { grid-template-columns: 1fr; } .strat-list { position: static; } }
+
+/* --- Maç içi taktik seçimi --- */
+.round-strategy-picker { display: grid; gap: 8px; }
+.round-strategy-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 6px; }
+.round-strategy-choices button { display: grid; gap: 2px; padding: 9px 10px; border: 1px solid #29322e; border-radius: 8px; background: #101513; color: var(--ink); text-align: left; cursor: pointer; }
+.round-strategy-choices button span { color: #7d8781; font-size: 9px; font-weight: 900; letter-spacing: .1em; }
+.round-strategy-choices button:first-child span { color: var(--acid); }
+.round-strategy-choices button b { font-size: 13px; }
+.round-strategy-choices button small { color: #85908a; font-size: 10px; }
+.round-strategy-choices button.selected { border-color: var(--acid); background: #182113; }
+.round-strategy-confirm { padding: 12px; border: 0; border-radius: 8px; background: #5865f2; color: #fff; font-size: 14px; font-weight: 900; cursor: pointer; }
+.round-strategy-confirm:disabled { opacity: .5; cursor: default; }
+.tactical-radar .player-path { fill: none; stroke-width: .7; stroke-linejoin: round; opacity: .9; }
+.player-end { position: absolute; display: grid; place-items: center; width: 18px; height: 18px; transform: translate(-50%, -50%); border-radius: 50%; color: #0a0d0c; font: 900 10px monospace; box-shadow: 0 0 0 2px #070a09; }
+.utility-marker { position: absolute; display: flex; align-items: center; gap: 3px; transform: translate(-10px, -50%); }
+.utility-marker b { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font: 900 10px monospace; box-shadow: 0 0 0 2px #070a09; }
+.utility-marker.smoke b { background: #c9d1d3; color: #1b2224; }
+.utility-marker.molotov b { background: #ff6a2a; color: #fff; }
+.utility-marker.flash b { background: #ffe45c; color: #2a2400; }
+.utility-marker small { padding: 1px 4px; border-radius: 3px; background: rgba(7, 10, 9, .82); color: #e7ebe8; font-size: 8px; font-weight: 800; white-space: nowrap; }
+.second-screen .round-strategy-choices button b { font-size: 15px; }

@@ -18,7 +18,14 @@ export type LivePlan = {
   adaptation: string;
   tasks: Array<{ role: string; playerName: string; text: string }>;
   phases?: TacticalPhase[];
+  // Onaylanabilir T taktiği: oyuncu rotaları ve utility noktaları.
+  strategyId?: string;
+  confirmed?: boolean;
+  playerPaths?: Array<{ name: string; color: string; points: Array<{ x: number; y: number }> }>;
+  utility?: Array<{ kind: string; x: number; y: number; label: string; thrower: string; time: number }>;
 };
+
+export type StrategyChoice = { id: string; title: string; site: string; summary: string; winRate: number | null; samples: number };
 
 export type RoundClockState = { elapsed: number | null; label: string; bombPlanted: boolean };
 
@@ -48,13 +55,20 @@ export function SquadLiveBoard({
   clock,
   self,
   holds,
+  choices = [],
+  discordReady = false,
+  onPick,
 }: {
   map: string;
   plan: LivePlan | null;
   clock?: LiveClock | null;
   self?: { x: number; y: number; alive?: boolean } | null;
   holds?: TacticalHold[];
+  choices?: StrategyChoice[];
+  discordReady?: boolean;
+  onPick?: (strategyId: string, options: { sendDiscord: boolean; confirm: boolean }) => Promise<void> | void;
 }) {
+  const [picking, setPicking] = useState("");
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 500);
@@ -68,12 +82,28 @@ export function SquadLiveBoard({
   return (
     <div className="squad-live-board">
       <div className="live-board-radar">
-        <TacticalRadar mapName={map} holds={plan?.side === "T" ? holds : []} phases={phases} activePhase={active} self={self} showHolds={plan?.side === "T"} />
+        <TacticalRadar mapName={map} holds={plan?.side === "T" && !plan.playerPaths ? holds : []} phases={phases} activePhase={active} self={self} showHolds={plan?.side === "T" && !plan.playerPaths} playerPaths={plan?.playerPaths} utility={plan?.utility} />
         <div className="live-board-clock"><span>{clockState.label}</span>{current && <b>{current.label}</b>}</div>
       </div>
       <div className="live-board-steps">
         {!plan && <p className="live-board-empty">CS2 bağlantısı ve round başlangıcı bekleniyor. GSI&apos;yi Canlı Koç ekranından kurduktan sonra plan otomatik gelir.</p>}
-        {plan && <header><span>{plan.side} · R{plan.round} · {plan.buyState}</span><h2>{plan.title}</h2><p>{plan.goal}</p></header>}
+        {plan && <header><span>{plan.side} · R{plan.round} · {plan.buyState}{plan.strategyId ? (plan.confirmed ? " · ONAYLANDI" : " · ÖNERİ") : ""}</span><h2>{plan.title}</h2><p>{plan.goal}</p></header>}
+        {plan?.side === "T" && choices.length > 0 && onPick && (
+          <div className="round-strategy-picker">
+            <div className="round-strategy-choices">
+              {choices.map((choice, index) => (
+                <button key={choice.id} className={choice.id === plan.strategyId ? "selected" : ""} disabled={Boolean(picking)} onClick={async () => { setPicking(choice.id); try { await onPick(choice.id, { sendDiscord: false, confirm: false }); } finally { setPicking(""); } }}>
+                  <span>{index === 0 ? "ÖNERİLEN" : "ALTERNATİF"}</span>
+                  <b>{choice.title}</b>
+                  <small>%{choice.winRate ?? "—"} · {choice.samples} giriş</small>
+                </button>
+              ))}
+            </div>
+            <button className="round-strategy-confirm" disabled={Boolean(picking) || !plan.strategyId} onClick={async () => { setPicking("confirm"); try { await onPick(plan.strategyId || "", { sendDiscord: discordReady, confirm: true }); } finally { setPicking(""); } }}>
+              {picking === "confirm" ? "Gönderiliyor…" : discordReady ? (plan.confirmed ? "Tekrar Discord'a gönder" : "Onayla ve Discord'a gönder") : (plan.confirmed ? "Onaylandı" : "Onayla")}
+            </button>
+          </div>
+        )}
         {plan && phases.length > 0 && (
           <ol className="phase-stepper">
             {phases.map((phase, index) => (

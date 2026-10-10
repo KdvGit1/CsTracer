@@ -26,7 +26,7 @@ import { SquadDiscordLive } from "./squad/discord_live.mjs";
 import { buildTacticalMap } from "./squad/tactics.mjs";
 import { applyAssignments, buildStrategies } from "./squad/strats.mjs";
 import { STRAT_IMAGE_NAME, buildStrategyImageModel, buildStrategyMessage, renderStrategyPng } from "./squad/strat_render.mjs";
-import { applyLiveFeedback, reconcileActiveSquadSessions, reconcileLiveSession, startLiveSession } from "./squad/live.mjs";
+import { applyLiveFeedback, confirmStrategy, reconcileActiveSquadSessions, reconcileLiveSession, startLiveSession } from "./squad/live.mjs";
 import {
   findPartyDiscoveries,
   normalizeSteamId,
@@ -406,6 +406,38 @@ function squadMatchForClient(match) {
     hasTimeline: Boolean(timeline?.rounds?.length),
     teams: (match.teams || []).map((team) => ({ ...team, players: (team.players || []).map(({ report, ...player }) => ({ ...player, hasReport: Boolean(report) })) })),
   };
+}
+
+// İstemciye taktiklerin tamamı yerine bu round için sıralı seçenek özeti gider.
+function liveSessionForClient(session) {
+  if (!session) return session;
+  const { strategies = [], ...rest } = session;
+  const byId = new Map(strategies.map((item) => [item.id, item]));
+  return {
+    ...rest,
+    strategyChoices: (session.strategyOptions || []).map((id) => byId.get(id)).filter(Boolean).map((item) => ({
+      id: item.id,
+      title: item.title,
+      site: item.site,
+      summary: item.summary,
+      winRate: item.evidence?.winRate ?? null,
+      samples: item.evidence?.samples || 0,
+    })),
+  };
+}
+
+// Takımın arşivdeki maçlarından o harita için T taktiği önerileri.
+function squadStrategies(squad) {
+  const matches = squadStore.listMatches();
+  const tactical = buildTacticalMap(matches, squad.map, { ownerSteamId: squad.ownerSteamId, roster: squad.roster });
+  return buildStrategies({ matches, roster: squad.roster, map: squad.map, tactical, ownerSteamId: squad.ownerSteamId });
+}
+
+// Onaylanan taktiğin görselini ve "kim ne yapacak" listesini Discord kanalına gönderir.
+async function sendStrategyToDiscord(squad, strategy) {
+  const mapLabel = squad.report?.mapLabel || squad.map;
+  const image = await renderStrategyPng(buildStrategyImageModel(strategy, { map: squad.map, mapLabel }), DATA_DIR);
+  await discordReporter.sendLiveMessage(buildStrategyMessage(strategy, { mapLabel }), { image, imageName: STRAT_IMAGE_NAME });
 }
 
 function resolveSquadOwnerSteamId(body = {}) {
@@ -2191,9 +2223,7 @@ const server = createServer(async (request, response) => {
         sendJson(response, 404, { error: "Takım raporu bulunamadı." }, origin);
         return;
       }
-      const matches = squadStore.listMatches();
-      const tactical = buildTacticalMap(matches, squad.map, { ownerSteamId: squad.ownerSteamId, roster: squad.roster });
-      const strategies = buildStrategies({ matches, roster: squad.roster, map: squad.map, tactical, ownerSteamId: squad.ownerSteamId });
+      const strategies = squadStrategies(squad);
       const mapLabel = squad.report?.mapLabel || squad.map;
       if (request.method === "GET" && !squadStratMatch[2]) {
         sendJson(response, 200, { ok: true, map: squad.map, mapLabel, roster: squad.roster, strategies, discordReady: discordReporter.isReady() }, origin);
@@ -2213,7 +2243,7 @@ const server = createServer(async (request, response) => {
           return;
         }
         if (squadStratMatch[2] === "send") {
-          await discordReporter.sendLiveMessage(buildStrategyMessage(strategy, { mapLabel }), { image, imageName: STRAT_IMAGE_NAME });
+          await sendStrategyToDiscord(squad, strategy);
           sendJson(response, 200, { ok: true, sentAt: Date.now() }, origin);
           return;
         }
@@ -2258,7 +2288,7 @@ const server = createServer(async (request, response) => {
     return;
   }
 
-  const squadLiveMatch = request.url?.match(/^\/squads\/([^/]+)\/live(?:\/(start|feedback|stop))?$/);
+  const squadLiveMatch = request.url?.match(/^\/squads\/([^/]+)\/live(?:\/(start|feedback|stop|strategy))?$/);
   if (squadLiveMatch) {
     try {
       const squadId = decodeURIComponent(squadLiveMatch[1]);
@@ -2268,11 +2298,44 @@ const server = createServer(async (request, response) => {
         sendJson(response, 404, { error: "Takım raporu bulunamadı." }, origin);
         return;
       }
-      if (request.method === "POST" && action === "start") {
-        const session = reconcileLiveSession(startLiveSession(squad), squad.report, getLiveState());
+      if (request.method === "POST" && action === "strategy") {
+        // Yan ekrandan seçilen taktik bu roundun planı olur; istenirse Discord'a gider.
+        const body = await readJsonBody(request, 32 * 1024);
+        const current = squadStore.getLiveSession(squadId) || startLiveSession(squad);
+        if (!Array.isArray(current.strategies) || !current.strategies.length) current.strategies = squadStrategies(squad);
+        const base = current.strategies.find((item) => item.id === String(body?.strategyId || ""));
+        if (!base) {
+          sendJson(response, 404, { error: "Taktik bulunamadı." }, origin);
+          return;
+        }
+        const strategy = applyAssignments(base, body?.assignments || {});
+        // Seçenek düğmesi yalnız planı değiştirir; Onayla düğmesi confirm: true gönderir.
+        const session = confirmStrategy(current, strategy, Date.now(), { confirmed: body?.confirm !== false });
         squadStore.saveLiveSession(squadId, session);
         squadDiscord.notify(squad, session);
-        sendJson(response, 200, { ok: true, session, squad, discord: squadDiscord.status(squadId) }, origin);
+        let discordError = "";
+        const wantsDiscord = Boolean(body?.sendDiscord) && body?.confirm !== false && discordReporter.isReady();
+        if (wantsDiscord) {
+          try {
+            await sendStrategyToDiscord(squad, strategy);
+          } catch (error) {
+            discordError = error instanceof Error ? error.message : String(error);
+          }
+        }
+        sendJson(response, 200, { ok: true, session: liveSessionForClient(session), discordSent: wantsDiscord && !discordError, discordError: discordError || undefined }, origin);
+        return;
+      }
+      if (request.method === "POST" && action === "start") {
+        const started = startLiveSession(squad);
+        try {
+          started.strategies = squadStrategies(squad);
+        } catch (error) {
+          recordLog("warn", "[SQUAD] Taktik önerileri hazırlanamadı: " + (error instanceof Error ? error.message : String(error)));
+        }
+        const session = reconcileLiveSession(started, squad.report, getLiveState());
+        squadStore.saveLiveSession(squadId, session);
+        squadDiscord.notify(squad, session);
+        sendJson(response, 200, { ok: true, session: liveSessionForClient(session), squad, discord: squadDiscord.status(squadId) }, origin);
         return;
       }
       if (request.method === "POST" && action === "feedback") {
@@ -2282,14 +2345,14 @@ const server = createServer(async (request, response) => {
         squadStore.saveLiveSession(squadId, session);
         if (body?.notes !== undefined) squadStore.updateNotes(squadId, body.notes);
         squadDiscord.notify(squad, session);
-        sendJson(response, 200, { ok: true, session, discord: squadDiscord.status(squadId) }, origin);
+        sendJson(response, 200, { ok: true, session: liveSessionForClient(session), discord: squadDiscord.status(squadId) }, origin);
         return;
       }
       if (request.method === "POST" && action === "stop") {
         const current = squadStore.getLiveSession(squadId) || startLiveSession(squad);
         const session = { ...current, active: false, currentPlan: null, updatedAt: Date.now() };
         squadStore.saveLiveSession(squadId, session);
-        sendJson(response, 200, { ok: true, session }, origin);
+        sendJson(response, 200, { ok: true, session: liveSessionForClient(session) }, origin);
         return;
       }
       if (request.method === "GET" && action === "state") {
@@ -2301,7 +2364,7 @@ const server = createServer(async (request, response) => {
         const session = reconcileLiveSession(current, squad.report, getLiveState());
         squadStore.saveLiveSession(squadId, session);
         squadDiscord.notify(squad, session);
-        sendJson(response, 200, { ok: true, session, squad, discord: squadDiscord.status(squadId) }, origin);
+        sendJson(response, 200, { ok: true, session: liveSessionForClient(session), squad, discord: squadDiscord.status(squadId) }, origin);
         return;
       }
       sendJson(response, 405, { error: "Desteklenmeyen canlı takım işlemi." }, origin);

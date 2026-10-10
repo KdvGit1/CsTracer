@@ -9,7 +9,7 @@ import { TSideReport } from "./TSideReport";
 import { SquadMapPlan } from "./SquadMapPlan";
 import { StratPicker } from "./StratPicker";
 import { DiscordSharePanel, type SquadDiscordStatus } from "./DiscordSharePanel";
-import { SquadLiveBoard, type LiveClock } from "./SquadLiveBoard";
+import { SquadLiveBoard, type LiveClock, type LivePlan, type StrategyChoice } from "./SquadLiveBoard";
 import type { TacticalMap, TacticalPhase, TeamTSideSummary } from "../lib/types";
 
 type SquadPlayer = { steamid: string; name: string };
@@ -79,6 +79,7 @@ type LiveSession = {
   capability: { allPlayers: boolean; localPosition: boolean; mode: string; message: string };
   clock?: LiveClock | null;
   self?: { x: number; y: number; z: number; alive: boolean } | null;
+  strategyChoices?: StrategyChoice[];
 };
 
 async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -419,6 +420,19 @@ export default function TeamCoachView() {
     }
   }
 
+  // Bu round oynanacak taktiği seçer; onayda görselli plan Discord'a gider.
+  async function pickStrategy(strategyId: string, { sendDiscord, confirm }: { sendDiscord: boolean; confirm: boolean }) {
+    if (!squadId) return;
+    try {
+      const payload = await jsonRequest<{ session: LiveSession; discordSent?: boolean; discordError?: string }>(`/squads/${encodeURIComponent(squadId)}/live/strategy`, { method: "POST", body: JSON.stringify({ strategyId, sendDiscord, confirm }) });
+      setLive(payload.session);
+      if (payload.discordError) toast.error(payload.discordError);
+      else if (payload.discordSent) toast.success("Taktik Discord'a gönderildi.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Taktik seçilemedi.");
+    }
+  }
+
   function openSecondScreen() {
     if (!squadId) return;
     const popup = window.open(`/yan-ekran?squad=${encodeURIComponent(squadId)}`, "tracer-yan-ekran", "popup,width=620,height=980");
@@ -584,7 +598,7 @@ export default function TeamCoachView() {
           <header className="squad-live-status"><div><span className={live?.connected ? "connected" : ""} />{live?.connected ? "GSI BAĞLI · CANLI TAKIM TAHTASI" : "GSI BEKLENİYOR"}</div><b>{live?.side || "?"} · R{live?.currentPlan?.round || live?.round || 1}</b><strong>CT {live?.score?.CT || 0} : {live?.score?.T || 0} T</strong><div className="live-header-actions"><button onClick={() => setFocusMode((value) => !value)}>{focusMode ? "Normal görünüme dön" : "Yan ekran modu"}</button><button onClick={() => openSecondScreen()}>Ayrı pencerede aç</button></div></header>
           {live?.statusMessage && <div className="squad-message"><IconWarning size={15} /> {live.statusMessage}</div>}
           <section className="current-round-plan has-board">
-            <SquadLiveBoard map={report.map} plan={live?.currentPlan || null} clock={live?.clock} self={live?.self} holds={report.tactical?.holds} />
+            <SquadLiveBoard map={report.map} plan={(live?.currentPlan as LivePlan | null) || null} clock={live?.clock} self={live?.self} holds={report.tactical?.holds} choices={live?.strategyChoices} discordReady={Boolean(discord?.ready)} onPick={pickStrategy} />
           </section>
           <aside className="live-coach-side">
             <DiscordSharePanel status={discord} busy={discordBusy} onToggle={(enabled) => void toggleDiscord(enabled)} onSendPlan={() => void sendPlanToDiscord()} />

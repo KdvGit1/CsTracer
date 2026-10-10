@@ -1,3 +1,5 @@
+import { rankStrategies, strategyToLivePlan } from "./live_strats.mjs";
+
 function normalizedSide(value) {
   const side = String(value || "").toUpperCase();
   return side === "CT" || side === "3" ? "CT" : side === "T" || side === "2" ? "T" : "";
@@ -56,6 +58,28 @@ export function chooseLivePlan(session, report, gsi) {
       ? "Tüm rotalar cooldown durumunda; en erken uygun plan kontrollü oynanıyor."
       : session.history.length ? "Geçmiş round sonucu, ekonomi ve rota cooldown’u ile seçildi." : "Çok maçlı tarihsel kanıta göre başlangıç planı.",
   };
+}
+
+/** T roundunda onaylanabilir taktik önerisi, aksi hâlde şablon plan seçer. */
+export function chooseRoundPlan(session, report, gsi) {
+  const side = normalizedSide(gsi?.player?.team) || session.side || "T";
+  const roundNumber = Number(gsi?.map?.round || 0) + 1;
+  if (side === "T" && Array.isArray(session.strategies) && session.strategies.length) {
+    const ranked = rankStrategies(session.strategies, session, roundNumber);
+    session.strategyOptions = ranked.map((strategy) => strategy.id);
+    return strategyToLivePlan(ranked[0], { round: roundNumber, buyState: buyState(gsi) });
+  }
+  session.strategyOptions = [];
+  return chooseLivePlan(session, report, gsi);
+}
+
+/** Yan ekrandan seçilen taktiği bu roundun planı yapar; onay ayrı bir adımdır. */
+export function confirmStrategy(inputSession, strategy, now = Date.now(), { confirmed = true } = {}) {
+  const session = structuredClone(inputSession);
+  const round = Number(session.currentPlan?.round || session.round || 1);
+  session.currentPlan = strategyToLivePlan(strategy, { round, buyState: session.currentPlan?.buyState || "full", confirmed });
+  session.updatedAt = now;
+  return session;
 }
 
 export function startLiveSession(squad) {
@@ -181,7 +205,7 @@ export function reconcileLiveSession(inputSession, report, gsi, now = Date.now()
   session.lastHealth = health;
 
   if (!session.currentPlan && !roundWinner && session.side) {
-    session.currentPlan = chooseLivePlan(session, report, gsi);
+    session.currentPlan = chooseRoundPlan(session, report, gsi);
   }
   session.round = roundNumber;
   session.updatedAt = now;
@@ -210,7 +234,7 @@ export function applyLiveFeedback(inputSession, report, feedback = {}, now = Dat
       player: { team: session.side, money: feedback.money || 4000 },
       team: { totalMoney: feedback.teamMoney || 20000, allies: [{}, {}, {}, {}] },
     };
-    session.currentPlan = chooseLivePlan(session, report, syntheticGsi);
+    session.currentPlan = chooseRoundPlan(session, report, syntheticGsi);
   }
   session.updatedAt = now;
   return session;

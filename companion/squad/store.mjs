@@ -165,7 +165,7 @@ export class SquadStore {
   saveLiveSession(squadId, session) {
     const sessions = this.listLiveSessions();
     sessions[String(squadId)] = session;
-    atomicWrite(this.livePath, sessions);
+    atomicWrite(this.livePath, sessions, { compact: true });
     return session;
   }
 }
