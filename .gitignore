@@ -1,58 +1,29 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+# Build outputs
+/target
+/TRACER.exe
+*.pdb
 
-# dependencies
-/node_modules
-/.pnp
-.pnp.*
-.yarn/*
-!.yarn/patches
-!.yarn/plugins
-!.yarn/releases
-!.yarn/versions
-
-# testing
-/coverage
-
-# next.js
-/.next/
-/.vinext/
-/out/
-
-# misc
-.DS_Store
-*.pem
-
-# debug
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-.pnpm-debug.log*
-
-# env files (can opt-in for committing if needed)
-.env*
-!.env.example
-/.npm-cache/
-
-# vercel
-.vercel
-
-/dist/
-/.wrangler/
-/outputs/
-/work/
-/release/
-/runtime/
-/model/*.gguf
-/TEMP/
-*.tsbuildinfo
-
-# oyuncu verileri ve oturum bilgileri — ASLA commit edilmemeli
-/data/
-steam_session.json
-faceit_config.json
-faceit_matches.json
-*.dem.gz
-recent_matches.json
+# User data & demos (NEVER commit!)
+/data
 *.dem
 *.dem.bz2
-*.rar
+*.dem.gz
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Secrets & local configs
+.env
+.env.*
+*session*.json
+*secret*.json
+*token*.json
+faceit_config.json
+discord_config.json
+
+# Logs & OS junk
+*.log
+Thumbs.db
+.DS_Store
