@@ -15,10 +15,12 @@ pub mod squad_view;
 use crate::model::{
     AppSettings, CoachDomain, CoachReport, DiscoveredDemo, JumpTarget, LiveGsiState,
     LongitudinalBaseline, MatchListEntry, MatchRecord, NotificationItem, PlayerMatchStats,
-    ProgressSnapshot, SquadReport, TeamSide,
+    ProgressSnapshot, SquadReport, SteamMatchItem, SteamQrStatus, TeamSide,
 };
 use crate::theme::{self, NavIconKind};
-use eframe::egui::{self, Align2, CornerRadius, FontId, Stroke, StrokeKind, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
@@ -197,6 +199,11 @@ pub enum UiAction {
     ScanLocalDemos,
     InstallGsi,
     SyncSteam,
+    StartSteamQr,
+    CancelSteamQr,
+    DisconnectSteam,
+    DownloadSteamMatch(SteamMatchItem),
+    DownloadAllNewSteamMatches,
     SyncFaceit,
     SaveSettings(AppSettings),
     SaveSecret(String, String),
@@ -240,6 +247,11 @@ pub struct UiContext<'a> {
     pub parse_status: Option<(&'a str, f32)>,
     pub status_toast: Option<&'a str>,
     pub last_feedback_log: &'a [(u16, String, bool)],
+    pub steam_qr: &'a SteamQrStatus,
+    pub steam_connected: bool,
+    pub steam_account_name: Option<&'a str>,
+    pub steam_matches: &'a [SteamMatchItem],
+    pub downloading_replay_id: Option<&'a str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +513,93 @@ pub fn display_map_name(raw: &str) -> String {
     match chars.next() {
         Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str().replace('_', " ")),
         None => "Bilinmeyen".to_owned(),
+    }
+}
+
+/// Renders a crisp, high-contrast vector QR code with pure `#FFFFFF` quiet-zone
+/// padding (>= 3 modules on all 4 sides), 6px rounded corners, `#2D3548` hairline border,
+/// and pixel-snapped `#0B0D11` dark modules for instant Steam Guard scanning.
+pub fn paint_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
+    let box_size = size_px.max(64.0);
+    let (rect, _resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::hover());
+    let painter = ui.painter();
+
+    let radius = CornerRadius::same(6);
+    painter.rect_filled(rect, radius, Color32::WHITE);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, theme::BORDER_STRONG),
+        StrokeKind::Inside,
+    );
+
+    if data.trim().is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "QR verisi yok",
+            FontId::proportional(11.5),
+            theme::TEXT_DIM,
+        );
+        return;
+    }
+
+    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "QR oluşturulamadı",
+            FontId::proportional(11.5),
+            theme::DANGER,
+        );
+        return;
+    };
+
+    let modules = code.width();
+    if modules == 0 {
+        return;
+    }
+    let colors = code.to_colors();
+
+    // Reserve at least 3 full modules of quiet zone around all 4 sides inside the 1px border.
+    const QUIET_MODULES: usize = 3;
+    let total_modules = modules + QUIET_MODULES * 2;
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+
+    let usable_phys = ((box_size - 3.0) * ppp)
+        .floor()
+        .max(total_modules as f32);
+    let mod_phys = (usable_phys / total_modules as f32).floor().max(1.0);
+    let mod_px = mod_phys / ppp;
+
+    let qr_draw_px = mod_px * modules as f32;
+    let origin_x = ((rect.center().x - qr_draw_px * 0.5) * ppp).round() / ppp;
+    let origin_y = ((rect.center().y - qr_draw_px * 0.5) * ppp).round() / ppp;
+
+    let dark_color = theme::BG_CANVAS; // #0B0D11
+
+    // Merge contiguous horizontal dark modules per row to prevent anti-aliasing seams.
+    for y in 0..modules {
+        let y0 = origin_y + y as f32 * mod_px;
+        let y1 = origin_y + (y + 1) as f32 * mod_px;
+        let mut x = 0usize;
+        while x < modules {
+            if colors[y * modules + x] == qrcode::Color::Dark {
+                let start_x = x;
+                while x < modules && colors[y * modules + x] == qrcode::Color::Dark {
+                    x += 1;
+                }
+                let x0 = origin_x + start_x as f32 * mod_px;
+                let x1 = origin_x + x as f32 * mod_px;
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                    CornerRadius::ZERO,
+                    dark_color,
+                );
+            } else {
+                x += 1;
+            }
+        }
     }
 }
 

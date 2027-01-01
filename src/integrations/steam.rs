@@ -1,4 +1,5 @@
 use crate::integrations::watcher::DEMO_MAGIC;
+use crate::model::SteamMatchItem;
 use bzip2_rs::DecoderReader;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
@@ -449,12 +450,10 @@ pub fn parse_gcpd_matches_from_html(html: &str, default_mode: &str) -> Vec<GcpdM
             .unwrap_or(html.len());
         let block = &html[start..end];
 
-        let Some(replay_url) = extract_replay_url_from_block(block) else {
-            continue;
-        };
-        let Ok(file_base) = replay_file_base(&replay_url) else {
-            continue;
-        };
+        let replay_opt = extract_replay_url_from_block(block);
+        let file_base_opt = replay_opt
+            .as_deref()
+            .and_then(|u| replay_file_base(u).ok());
 
         let left_end = block.find("class=\"csgo_scoreboard_inner_right\"").unwrap_or(block.len());
         let left_block = &block[..left_end];
@@ -468,7 +467,10 @@ pub fn parse_gcpd_matches_from_html(html: &str, default_mode: &str) -> Vec<GcpdM
             .find(|c| looks_like_gmt_date(c))
             .cloned()
             .unwrap_or_default();
-        let timestamp = parse_gmt_timestamp(&raw_date).unwrap_or_else(unix_secs_now);
+        if file_base_opt.is_none() && raw_date.is_empty() {
+            continue;
+        }
+        let timestamp = parse_gcpd_timestamp(&raw_date).unwrap_or_else(unix_secs_now);
 
         let wait_time = left_cells
             .iter()
@@ -490,8 +492,18 @@ pub fn parse_gcpd_matches_from_html(html: &str, default_mode: &str) -> Vec<GcpdM
         let mut players = parse_player_rows(team1_html, 1);
         players.extend(parse_player_rows(team2_html, 2));
 
+        let (match_id, replay_url, file_name) = match (replay_opt, file_base_opt) {
+            (Some(url), Some(base)) => (format!("gcpd_{base}"), url, format!("{base}.dem")),
+            _ => {
+                let hash = fnv1a_64(&format!(
+                    "{map_name}|{raw_date}|{team1_score}:{team2_score}"
+                ));
+                (format!("gcpd_{hash:016x}"), String::new(), String::new())
+            }
+        };
+
         matches.push(GcpdMatchEntry {
-            match_id: format!("gcpd_{file_base}"),
+            match_id,
             map_name,
             mode,
             timestamp,
@@ -499,7 +511,7 @@ pub fn parse_gcpd_matches_from_html(html: &str, default_mode: &str) -> Vec<GcpdM
             duration,
             wait_time,
             replay_url,
-            file_name: format!("{file_base}.dem"),
+            file_name,
             team1_score,
             team2_score,
             players,
@@ -597,11 +609,29 @@ fn looks_like_gmt_date(s: &str) -> bool {
         && b[16] == b':'
 }
 
-fn parse_gmt_timestamp(raw: &str) -> Option<i64> {
-    let cleaned = raw.trim().trim_end_matches("GMT").trim();
+fn parse_gcpd_timestamp(raw: &str) -> Option<i64> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches("GMT")
+        .trim_end_matches("UTC")
+        .trim();
+    if cleaned.len() >= 19 {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(&cleaned[..19], "%Y-%m-%d %H:%M:%S") {
+            return Some(dt.and_utc().timestamp());
+        }
+    }
     NaiveDateTime::parse_from_str(cleaned, "%Y-%m-%d %H:%M:%S")
         .ok()
         .map(|dt| dt.and_utc().timestamp())
+}
+
+fn fnv1a_64(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in input.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 fn extract_scoreboard_score(block: &str) -> Option<(usize, u16, u16)> {
@@ -795,20 +825,40 @@ fn parse_mvp_stars(cell: &str) -> u8 {
     }
 }
 
-/// Fetches a Steam GCPD tab using a browser cookie string (`steamLoginSecure=...; sessionid=...`).
-pub fn fetch_gcpd_matches_via_cookie(
-    steam_id_64: &str,
+enum GcpdFetchError {
+    AuthExpired(String),
+    Other(String),
+}
+
+impl GcpdFetchError {
+    fn into_message(self) -> String {
+        match self {
+            GcpdFetchError::AuthExpired(msg) | GcpdFetchError::Other(msg) => msg,
+        }
+    }
+}
+
+fn is_auth_expired_error_msg(msg: &str) -> bool {
+    msg.contains("oturumu reddedildi veya süresi doldu")
+        || msg.contains("HTTP 401")
+        || msg.contains("HTTP 403")
+}
+
+fn fetch_gcpd_matches_from_base(
+    base_url: &str,
     cookie_header: &str,
     tab: &str,
-) -> Result<Vec<GcpdMatchEntry>, String> {
-    if !is_valid_steam_id_64(steam_id_64) {
-        return Err("Geçerli 17 haneli SteamID64 gerekli.".to_string());
-    }
+) -> Result<Vec<GcpdMatchEntry>, GcpdFetchError> {
     if cookie_header.trim().is_empty() {
-        return Err("Steam oturum çerezi boş olamaz.".to_string());
+        return Err(GcpdFetchError::Other(
+            "Steam oturum çerezi boş olamaz.".to_string(),
+        ));
     }
-    if !tab.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err("Geçersiz GCPD sekmesi.".to_string());
+    if !tab
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(GcpdFetchError::Other("Geçersiz GCPD sekmesi.".to_string()));
     }
 
     let agent = Agent::config_builder()
@@ -817,25 +867,31 @@ pub fn fetch_gcpd_matches_via_cookie(
         .build()
         .new_agent();
 
-    let url = format!("https://steamcommunity.com/profiles/{steam_id_64}/gcpd/730/");
     let mut resp = agent
-        .get(&url)
+        .get(base_url)
         .query("ajax", "1")
         .query("tab", tab)
         .header("Cookie", cookie_header.trim())
+        .header("Accept", "application/json, text/javascript, */*; q=0.01")
         .header("User-Agent", "Mozilla/5.0 TRACER/2.0")
         .call()
-        .map_err(|e| format!("Steam Community isteği başarısız: {e}"))?;
+        .map_err(|e| GcpdFetchError::Other(format!("Steam Community isteği başarısız: {e}")))?;
 
     let status = resp.status().as_u16();
     if status == 401 || status == 403 {
-        return Err("Steam oturumu reddedildi veya süresi doldu.".to_string());
+        return Err(GcpdFetchError::AuthExpired(
+            "Steam oturumu reddedildi veya süresi doldu.".to_string(),
+        ));
     }
     if status == 429 {
-        return Err("Steam istek sınırına ulaşıldı; biraz sonra yeniden deneyin.".to_string());
+        return Err(GcpdFetchError::Other(
+            "Steam istek sınırına ulaşıldı; biraz sonra yeniden deneyin.".to_string(),
+        ));
     }
     if !(200..300).contains(&status) {
-        return Err(format!("Steam GCPD isteği başarısız (HTTP {status})."));
+        return Err(GcpdFetchError::Other(format!(
+            "Steam GCPD isteği başarısız (HTTP {status})."
+        )));
     }
 
     let body_text = resp
@@ -843,13 +899,30 @@ pub fn fetch_gcpd_matches_via_cookie(
         .with_config()
         .limit(MAX_GCPD_BODY_BYTES)
         .read_to_string()
-        .map_err(|e| format!("Steam GCPD yanıtı okunamadı: {e}"))?;
+        .map_err(|e| GcpdFetchError::Other(format!("Steam GCPD yanıtı okunamadı: {e}")))?;
 
-    let json: serde_json::Value = serde_json::from_str(&body_text).map_err(|_| {
-        "Steam geçersiz yanıt döndürdü; giriş çerezini yenileyin.".to_string()
-    })?;
+    let json: serde_json::Value = match serde_json::from_str(&body_text) {
+        Ok(v) => v,
+        Err(_) => {
+            let lower = body_text.to_ascii_lowercase();
+            if lower.contains("steamcommunity.com/login")
+                || lower.contains("g_steamid = false")
+                || lower.contains("dologin")
+            {
+                return Err(GcpdFetchError::AuthExpired(
+                    "Steam oturumu reddedildi veya süresi doldu.".to_string(),
+                ));
+            }
+            return Err(GcpdFetchError::Other(
+                "Steam geçersiz yanıt döndürdü; giriş çerezini yenileyin.".to_string(),
+            ));
+        }
+    };
+
     if json.get("success").and_then(|v| v.as_bool()) != Some(true) {
-        return Err("Steam GCPD verisi alınamadı (oturum yenileme gerekebilir).".to_string());
+        return Err(GcpdFetchError::Other(
+            "Steam GCPD verisi alınamadı (oturum yenileme gerekebilir).".to_string(),
+        ));
     }
 
     let html = json.get("html").and_then(|v| v.as_str()).unwrap_or("");
@@ -860,6 +933,184 @@ pub fn fetch_gcpd_matches_via_cookie(
         .unwrap_or("Rekabetçi");
 
     Ok(parse_gcpd_matches_from_html(html, mode_label))
+}
+
+/// Fetches a Steam GCPD tab using a browser cookie string (`steamLoginSecure=...; sessionid=...`).
+pub fn fetch_gcpd_matches_via_cookie(
+    steam_id_64: &str,
+    cookie_header: &str,
+    tab: &str,
+) -> Result<Vec<GcpdMatchEntry>, String> {
+    if !is_valid_steam_id_64(steam_id_64) {
+        return Err("Geçerli 17 haneli SteamID64 gerekli.".to_string());
+    }
+    let url = format!(
+        "https://steamcommunity.com/profiles/{}/gcpd/730/",
+        steam_id_64.trim()
+    );
+    fetch_gcpd_matches_from_base(&url, cookie_header, tab).map_err(GcpdFetchError::into_message)
+}
+
+fn extract_steam_id_from_cookie(cookie_header: &str) -> Option<String> {
+    for part in cookie_header.split(';') {
+        let Some((name, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("steamLoginSecure") {
+            continue;
+        }
+        let cleaned = value.trim().trim_matches('"');
+        let decoded = urlencoding::decode(cleaned)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| cleaned.to_string());
+        if let Some((sid, _)) = decoded.split_once("||") {
+            let sid = sid.trim();
+            if is_valid_steam_id_64(sid) {
+                return Some(sid.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Converts parsed `GcpdMatchEntry` rows into deduplicated, newest-first `SteamMatchItem`s.
+pub fn convert_gcpd_entries_to_steam_items(
+    entries: &[GcpdMatchEntry],
+    steam_id_64: &str,
+) -> Vec<SteamMatchItem> {
+    let target_sid = steam_id_64.trim();
+    let mut seen_keys = HashSet::new();
+    let mut items = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let replay_url = entry.replay_url.trim().to_string();
+        let expired = replay_url.is_empty() || !is_allowed_replay_url(&replay_url);
+
+        let dedup_key = if !replay_url.is_empty() {
+            format!("url:{replay_url}")
+        } else {
+            format!("meta:{}|{}", entry.map_name, entry.raw_date.trim())
+        };
+        if !seen_keys.insert(dedup_key) {
+            continue;
+        }
+
+        let id = if !expired {
+            replay_file_base(&replay_url).unwrap_or_else(|_| {
+                let hash = fnv1a_64(&format!(
+                    "{}|{}|{}:{}",
+                    entry.map_name,
+                    entry.raw_date.trim(),
+                    entry.team1_score,
+                    entry.team2_score
+                ));
+                format!("gcpd_{hash:016x}")
+            })
+        } else {
+            let hash = fnv1a_64(&format!(
+                "{}|{}|{}:{}",
+                entry.map_name,
+                entry.raw_date.trim(),
+                entry.team1_score,
+                entry.team2_score
+            ));
+            format!("gcpd_{hash:016x}")
+        };
+
+        let me = if !target_sid.is_empty() {
+            entry.players.iter().find(|p| p.steam_id == target_sid)
+        } else {
+            None
+        };
+        let my_kda = me
+            .map(|p| format!("{}/{}/{}", p.kills, p.deaths, p.assists))
+            .unwrap_or_default();
+        let score_text = match me {
+            Some(p) if p.team_num == 2 => {
+                format!("{} - {}", entry.team2_score, entry.team1_score)
+            }
+            _ => format!("{} - {}", entry.team1_score, entry.team2_score),
+        };
+        let timestamp = parse_gcpd_timestamp(&entry.raw_date).unwrap_or(entry.timestamp);
+
+        items.push(SteamMatchItem {
+            id,
+            replay_url,
+            map_name: entry.map_name.clone(),
+            mode: entry.mode.clone(),
+            date_text: entry.raw_date.clone(),
+            timestamp,
+            score_text,
+            my_kda,
+            analyzed: false,
+            downloading: false,
+            expired,
+        });
+    }
+
+    items.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| a.id.cmp(&b.id)));
+    items
+}
+
+/// Fetches all 4 Steam GCPD match history tabs (`GCPD_TABS`), trying `/profiles/{id}/gcpd/730/`
+/// first and falling back to `/my/gcpd/730/` on non-auth errors.
+pub fn fetch_all_gcpd_matches(
+    steam_id_64: &str,
+    cookie_header: &str,
+) -> Result<Vec<SteamMatchItem>, String> {
+    if cookie_header.trim().is_empty() {
+        return Err("Steam oturum çerezi boş olamaz.".to_string());
+    }
+
+    let effective_sid = if is_valid_steam_id_64(steam_id_64) {
+        steam_id_64.trim().to_string()
+    } else {
+        extract_steam_id_from_cookie(cookie_header).unwrap_or_default()
+    };
+
+    let mut all_entries = Vec::new();
+    let mut success_tabs = 0usize;
+    let mut last_err: Option<String> = None;
+
+    for &(tab, _label) in GCPD_TABS {
+        if is_valid_steam_id_64(&effective_sid) {
+            match fetch_gcpd_matches_via_cookie(&effective_sid, cookie_header, tab) {
+                Ok(entries) => {
+                    success_tabs += 1;
+                    all_entries.extend(entries);
+                    continue;
+                }
+                Err(err_msg) => {
+                    if is_auth_expired_error_msg(&err_msg) {
+                        return Err(err_msg);
+                    }
+                    last_err = Some(err_msg);
+                }
+            }
+        }
+
+        match fetch_gcpd_matches_from_base(
+            "https://steamcommunity.com/my/gcpd/730/",
+            cookie_header,
+            tab,
+        ) {
+            Ok(entries) => {
+                success_tabs += 1;
+                all_entries.extend(entries);
+            }
+            Err(GcpdFetchError::AuthExpired(err_msg)) => return Err(err_msg),
+            Err(GcpdFetchError::Other(err_msg)) => last_err = Some(err_msg),
+        }
+    }
+
+    if success_tabs == 0 {
+        return Err(last_err.unwrap_or_else(|| "Steam GCPD maç geçmişi alınamadı.".to_string()));
+    }
+
+    Ok(convert_gcpd_entries_to_steam_items(
+        &all_entries,
+        &effective_sid,
+    ))
 }
 
 pub fn is_valid_steam_id_64(steam_id: &str) -> bool {
@@ -1055,5 +1306,67 @@ mod tests {
         assert!(is_valid_share_code("CSGO-AbCd1-EfGh2-IjKl3-MnOp4-QrSt5"));
         assert!(!is_valid_share_code("CSGO-123-456"));
         assert!(!is_valid_share_code("invalid"));
+    }
+
+    #[test]
+    fn converts_fixture_entries_to_sorted_deduped_steam_items() {
+        let fixture = Path::new(r"D:\CsTracker\data\found_matchhistorycompetitivepermap.html");
+        if !fixture.is_file() {
+            return;
+        }
+        let html = fs::read_to_string(fixture).expect("read gcpd html fixture");
+        let parsed = parse_gcpd_matches_from_html(&html, "Ranked Rekabetçi");
+        assert!(parsed.len() >= 2);
+
+        // Inject a duplicate replay_url entry + an expired entry with empty replay_url
+        let mut entries = parsed.clone();
+        entries.push(parsed[0].clone());
+        entries.push(GcpdMatchEntry {
+            match_id: "expired_manual".to_string(),
+            map_name: "de_mirage".to_string(),
+            mode: "Premier".to_string(),
+            timestamp: 0,
+            raw_date: "2026-12-27 19:30:12 GMT".to_string(),
+            replay_url: String::new(),
+            team1_score: 13,
+            team2_score: 9,
+            players: vec![GcpdPlayerRow {
+                steam_id: "76561198994446136".to_string(),
+                name: "Robbie Schuurmans".to_string(),
+                team_num: 1,
+                kills: 24,
+                deaths: 12,
+                assists: 5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let items = convert_gcpd_entries_to_steam_items(&entries, "76561198994446136");
+        // Duplicate was removed, expired entry kept => parsed.len() + 1
+        assert_eq!(items.len(), parsed.len() + 1);
+
+        // Newest-first sort puts 2026-12-27 19:30:12 GMT first
+        assert_eq!(items[0].date_text, "2026-12-27 19:30:12 GMT");
+        assert_eq!(items[0].timestamp, 1798399812);
+        assert!(items[0].expired);
+        assert!(items[0].id.starts_with("gcpd_"));
+        assert_eq!(items[0].my_kda, "24/12/5");
+        assert_eq!(items[0].score_text, "13 - 9");
+
+        // Verify valid replay item has filename base as id & exact K/D/A
+        let valid_first = items
+            .iter()
+            .find(|i| i.id == "003838664880936714467_1150226278")
+            .expect("expected first fixture match");
+        assert!(!valid_first.expired);
+        assert_eq!(valid_first.my_kda, "20/13/10");
+        assert_eq!(valid_first.score_text, "7 - 13");
+        assert_eq!(valid_first.date_text, "2026-08-23 20:11:09 GMT");
+
+        // Verify sorted descending by timestamp
+        for pair in items.windows(2) {
+            assert!(pair[0].timestamp >= pair[1].timestamp);
+        }
     }
 }

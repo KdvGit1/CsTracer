@@ -23,12 +23,14 @@ use eframe::egui::{self, Vec2, ViewportCommand};
 use model::{
     AppSettings, CoachReport, DiscoveredDemo, GamePerformanceState, LiveGsiState,
     LongitudinalBaseline, MatchListEntry, MatchRecord, NotificationItem, ProgressSnapshot,
-    SquadReport,
+    SquadReport, SteamMatchItem, SteamQrPhase, SteamQrStatus,
 };
 use ui::{AnalysisSubTab, NavTab, UiAction, UiContext, UiState};
 
-const MAIN_WIN_W: f32 = 1360.0;
-const MAIN_WIN_H: f32 = 860.0;
+const MAIN_WIN_W: f32 = 1440.0;
+const MAIN_WIN_H: f32 = 900.0;
+const MIN_MAIN_W: f32 = 960.0;
+const MIN_MAIN_H: f32 = 620.0;
 const MINI_WIN_W: f32 = 360.0;
 const MINI_WIN_H: f32 = 228.0;
 
@@ -46,9 +48,19 @@ enum WorkerCmd {
     SyncSteam {
         steam_id_64: String,
         cookie: Option<String>,
+        refresh_token: Option<String>,
+        account_name: Option<String>,
         web_api_key: Option<String>,
         auth_code: String,
         known_share_code: String,
+        auto_download_newest: bool,
+        retention_limit: u32,
+        existing_ids: HashSet<String>,
+        existing_files: HashSet<String>,
+    },
+    DownloadSteamMatches {
+        items: Vec<SteamMatchItem>,
+        retention_limit: u32,
     },
     SyncFaceit {
         api_key: Option<String>,
@@ -75,6 +87,18 @@ enum WorkerEvent {
     Toast(String),
     Notification { category: String, message: String },
     SteamSynced(usize),
+    SteamMatchesFetched {
+        items: Vec<SteamMatchItem>,
+        renewed_cookie: Option<String>,
+    },
+    SteamQrUpdate(SteamQrStatus),
+    SteamQrSucceeded {
+        steam_id_64: String,
+        account_name: String,
+        refresh_token: String,
+        cookie_header: String,
+    },
+    SteamDownloadState(Option<String>),
     FaceitSynced(usize),
 }
 
@@ -88,20 +112,14 @@ struct QaShot {
     tab: NavTab,
     sub_tab: AnalysisSubTab,
     mini_hud: bool,
+    demo_qr: bool,
 }
 
-const QA_SHOTS: [QaShot; 11] = [
-    QaShot { filename: "qa_home.png", tab: NavTab::Home, sub_tab: AnalysisSubTab::Summary, mini_hud: false },
-    QaShot { filename: "qa_matches.png", tab: NavTab::Matches, sub_tab: AnalysisSubTab::Summary, mini_hud: false },
-    QaShot { filename: "qa_analysis.png", tab: NavTab::Analysis, sub_tab: AnalysisSubTab::Summary, mini_hud: false },
-    QaShot { filename: "qa_aim_hitbox.png", tab: NavTab::Analysis, sub_tab: AnalysisSubTab::AimHitbox, mini_hud: false },
-    QaShot { filename: "qa_duels.png", tab: NavTab::Analysis, sub_tab: AnalysisSubTab::Duels, mini_hud: false },
-    QaShot { filename: "qa_radar.png", tab: NavTab::Analysis, sub_tab: AnalysisSubTab::Radar, mini_hud: false },
-    QaShot { filename: "qa_economy_tside.png", tab: NavTab::Analysis, sub_tab: AnalysisSubTab::EconomyTSide, mini_hud: false },
-    QaShot { filename: "qa_growth.png", tab: NavTab::Growth, sub_tab: AnalysisSubTab::Summary, mini_hud: false },
-    QaShot { filename: "qa_live_gsi.png", tab: NavTab::Live, sub_tab: AnalysisSubTab::Summary, mini_hud: false },
-    QaShot { filename: "qa_squad.png", tab: NavTab::Squad, sub_tab: AnalysisSubTab::Summary, mini_hud: false },
-    QaShot { filename: "qa_mini_hud.png", tab: NavTab::Live, sub_tab: AnalysisSubTab::Summary, mini_hud: true },
+const QA_SHOTS: [QaShot; 4] = [
+    QaShot { filename: "qa_home.png", tab: NavTab::Home, sub_tab: AnalysisSubTab::Summary, mini_hud: false, demo_qr: false },
+    QaShot { filename: "qa_matches.png", tab: NavTab::Matches, sub_tab: AnalysisSubTab::Summary, mini_hud: false, demo_qr: false },
+    QaShot { filename: "qa_steam_qr.png", tab: NavTab::Matches, sub_tab: AnalysisSubTab::Summary, mini_hud: false, demo_qr: true },
+    QaShot { filename: "qa_settings_qr.png", tab: NavTab::Settings, sub_tab: AnalysisSubTab::Summary, mini_hud: false, demo_qr: true },
 ];
 
 struct QaHarness {
@@ -140,9 +158,18 @@ struct TracerApp {
     force_quit: bool,
 
     worker_tx: mpsc::Sender<WorkerCmd>,
+    worker_ev_tx: mpsc::Sender<WorkerEvent>,
     worker_rx: mpsc::Receiver<WorkerEvent>,
     worker_active_flag: Arc<AtomicBool>,
     cs2_active_flag: Arc<AtomicBool>,
+
+    steam_qr_status: SteamQrStatus,
+    steam_qr_cancel: Option<Arc<AtomicBool>>,
+    steam_connected: bool,
+    steam_account_name: Option<String>,
+    steam_matches: Vec<SteamMatchItem>,
+    downloading_replay_id: Option<String>,
+    last_steam_sync: Instant,
 
     ui_state: UiState,
     parse_status: Option<(String, f32)>,
@@ -192,11 +219,27 @@ impl TracerApp {
 
         spawn_worker_thread(
             worker_cmd_rx,
-            worker_ev_tx,
+            worker_ev_tx.clone(),
             Arc::clone(&cs2_active_flag),
             Arc::clone(&worker_active_flag),
             cc.egui_ctx.clone(),
         );
+
+        let steam_account_name = db.get_secret(db::SECRET_KEY_STEAM_ACCOUNT).ok().flatten();
+        let has_steam_cookie = db
+            .get_secret(db::SECRET_KEY_STEAM_COOKIE)
+            .ok()
+            .flatten()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_steam_refresh = db
+            .get_secret(db::SECRET_KEY_STEAM_REFRESH_TOKEN)
+            .ok()
+            .flatten()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let steam_connected = has_steam_cookie || has_steam_refresh;
+        let steam_matches = db.load_steam_matches().unwrap_or_default();
 
         let mut app = Self {
             db,
@@ -218,9 +261,27 @@ impl TracerApp {
             tray_registered: false,
             force_quit: false,
             worker_tx: worker_cmd_tx,
+            worker_ev_tx,
             worker_rx: worker_ev_rx,
             worker_active_flag,
             cs2_active_flag,
+            steam_qr_status: if steam_connected {
+                SteamQrStatus {
+                    phase: SteamQrPhase::Connected,
+                    challenge_url: None,
+                    account_name: steam_account_name.clone(),
+                    steam_id_64: None,
+                    message: "Steam hesabı bağlı.".to_string(),
+                }
+            } else {
+                SteamQrStatus::default()
+            },
+            steam_qr_cancel: None,
+            steam_connected,
+            steam_account_name,
+            steam_matches,
+            downloading_replay_id: None,
+            last_steam_sync: Instant::now() - Duration::from_secs(290),
             ui_state: UiState::default(),
             parse_status: None,
             status_toast: None,
@@ -416,6 +477,60 @@ impl TracerApp {
                 self.ui_state.active_tab = shot.tab;
                 self.ui_state.analysis_sub_tab = shot.sub_tab;
                 self.ui_state.mini_hud_mode = shot.mini_hud;
+                if shot.demo_qr {
+                    self.steam_connected = false;
+                    self.steam_qr_status = SteamQrStatus {
+                        phase: SteamQrPhase::WaitingScan,
+                        challenge_url: Some("https://s.team/q/1/478109753232517213".to_string()),
+                        account_name: None,
+                        steam_id_64: None,
+                        message: "Steam Guard ile QR kodu okutun — onaylandığında son maçlarınız otomatik çekilecek.".to_string(),
+                    };
+                    self.steam_matches = vec![
+                        SteamMatchItem {
+                            id: "steam_demo_1".to_string(),
+                            replay_url: "http://replay123.valve.net/730/003838656071958790695_1500629803.dem.bz2".to_string(),
+                            map_name: "de_mirage".to_string(),
+                            mode: "Premier".to_string(),
+                            date_text: "2027-01-01 23:40 GMT".to_string(),
+                            timestamp: 1_798_846_800,
+                            score_text: "13 : 9".to_string(),
+                            my_kda: "21/14/5".to_string(),
+                            analyzed: false,
+                            downloading: false,
+                            expired: false,
+                        },
+                        SteamMatchItem {
+                            id: "steam_demo_2".to_string(),
+                            replay_url: "http://replay123.valve.net/730/003838647688182628870_0282673516.dem.bz2".to_string(),
+                            map_name: "de_anubis".to_string(),
+                            mode: "Rekabetçi".to_string(),
+                            date_text: "2027-01-01 21:15 GMT".to_string(),
+                            timestamp: 1_798_838_100,
+                            score_text: "13 : 3".to_string(),
+                            my_kda: "16/9/4".to_string(),
+                            analyzed: true,
+                            downloading: false,
+                            expired: false,
+                        },
+                        SteamMatchItem {
+                            id: "steam_demo_3".to_string(),
+                            replay_url: String::new(),
+                            map_name: "de_inferno".to_string(),
+                            mode: "Rekabetçi".to_string(),
+                            date_text: "2026-12-01 18:00 GMT".to_string(),
+                            timestamp: 1_796_148_000,
+                            score_text: "7 : 13".to_string(),
+                            my_kda: "14/16/3".to_string(),
+                            analyzed: false,
+                            downloading: false,
+                            expired: true,
+                        },
+                    ];
+                } else {
+                    self.steam_qr_status = SteamQrStatus::default();
+                    self.steam_matches.clear();
+                }
             }
         }
     }
@@ -602,7 +717,86 @@ impl TracerApp {
                     self.notifications = self.db.list_notifications(50).unwrap_or_default();
                 }
                 WorkerEvent::SteamSynced(n) => {
-                    self.show_toast(format!("Steam taraması tamamlandı: {n} yeni maç bulundu."));
+                    self.show_toast(format!("Steam taraması tamamlandı: {n} maç kontrol edildi."));
+                }
+                WorkerEvent::SteamMatchesFetched {
+                    mut items,
+                    renewed_cookie,
+                } => {
+                    if let Some(cookie) = renewed_cookie {
+                        if let Ok(enc) = integrations::dpapi::protect_secret(&cookie) {
+                            let _ = self.db.set_secret(db::SECRET_KEY_STEAM_COOKIE, &enc);
+                        }
+                    }
+                    let existing_files: HashSet<String> = self
+                        .matches
+                        .iter()
+                        .map(|m| m.file_name.to_lowercase())
+                        .collect();
+                    let existing_ids: HashSet<String> =
+                        self.matches.iter().map(|m| m.id.clone()).collect();
+                    for item in &mut items {
+                        let base_name = integrations::steam::replay_file_base(&item.replay_url)
+                            .map(|b| format!("{b}.dem").to_lowercase())
+                            .unwrap_or_default();
+                        item.analyzed = existing_ids.contains(&item.id)
+                            || (!base_name.is_empty() && existing_files.contains(&base_name));
+                    }
+                    let _ = self.db.save_steam_matches(&items);
+                    let new_count = items.iter().filter(|i| !i.analyzed && !i.expired).count();
+                    self.steam_matches = items;
+                    self.last_steam_sync = Instant::now();
+                    self.show_toast(format!(
+                        "Steam GCPD güncellendi: {} maç ({} indirilmeye hazır).",
+                        self.steam_matches.len(),
+                        new_count
+                    ));
+                }
+                WorkerEvent::SteamQrUpdate(status) => {
+                    self.steam_qr_status = status;
+                }
+                WorkerEvent::SteamQrSucceeded {
+                    steam_id_64,
+                    account_name,
+                    refresh_token,
+                    cookie_header,
+                } => {
+                    self.steam_qr_cancel = None;
+                    if let Ok(enc) = integrations::dpapi::protect_secret(&refresh_token) {
+                        let _ = self.db.set_secret(db::SECRET_KEY_STEAM_REFRESH_TOKEN, &enc);
+                    }
+                    if let Ok(enc) = integrations::dpapi::protect_secret(&cookie_header) {
+                        let _ = self.db.set_secret(db::SECRET_KEY_STEAM_COOKIE, &enc);
+                    }
+                    let _ = self.db.set_secret(db::SECRET_KEY_STEAM_ACCOUNT, &account_name);
+                    self.settings.steam_id_64 = steam_id_64.clone();
+                    if self.settings.player_steam_id.is_empty() {
+                        self.settings.player_steam_id = steam_id_64.clone();
+                        self.settings.player_name = account_name.clone();
+                    }
+                    let _ = self.db.save_settings(&self.settings);
+                    self.steam_connected = true;
+                    self.steam_account_name = Some(account_name.clone());
+                    self.steam_qr_status = SteamQrStatus {
+                        phase: SteamQrPhase::Connected,
+                        challenge_url: None,
+                        account_name: Some(account_name.clone()),
+                        steam_id_64: Some(steam_id_64),
+                        message: "Steam hesabı bağlandı. Güncel maçlar çekiliyor…".to_string(),
+                    };
+                    let _ = self.db.add_notification(
+                        "steam",
+                        &format!("Steam QR ile bağlanıldı: {account_name}"),
+                    );
+                    self.notifications = self.db.list_notifications(50).unwrap_or_default();
+                    self.show_toast(format!("Steam bağlandı ({account_name})! Güncel maçlar çekiliyor…"));
+                    self.trigger_steam_sync(self.settings.auto_analyze_demos);
+                }
+                WorkerEvent::SteamDownloadState(active_id) => {
+                    self.downloading_replay_id = active_id.clone();
+                    for item in &mut self.steam_matches {
+                        item.downloading = active_id.as_deref() == Some(item.id.as_str());
+                    }
                 }
                 WorkerEvent::FaceitSynced(n) => {
                     self.show_toast(format!("FACEIT taraması tamamlandı: {n} maç alındı."));
@@ -692,25 +886,59 @@ impl TracerApp {
                     }
                 }
                 UiAction::SyncSteam => {
-                    let cookie = self
-                        .db
-                        .get_secret(db::SECRET_KEY_STEAM_COOKIE)
-                        .ok()
-                        .flatten()
-                        .and_then(|s| integrations::dpapi::unprotect_or_passthrough(&s).ok());
-                    let api_key = self
-                        .db
-                        .get_secret(db::SECRET_KEY_STEAM_WEB_API)
-                        .ok()
-                        .flatten()
-                        .and_then(|s| integrations::dpapi::unprotect_or_passthrough(&s).ok());
-                    let _ = self.worker_tx.send(WorkerCmd::SyncSteam {
-                        steam_id_64: self.settings.steam_id_64.clone(),
-                        cookie,
-                        web_api_key: api_key,
-                        auth_code: self.settings.steam_auth_code.clone(),
-                        known_share_code: self.settings.steam_known_share_code.clone(),
-                    });
+                    self.trigger_steam_sync(false);
+                }
+                UiAction::StartSteamQr => {
+                    self.start_steam_qr_login(ctx);
+                }
+                UiAction::CancelSteamQr => {
+                    if let Some(flag) = self.steam_qr_cancel.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    self.steam_qr_status = SteamQrStatus::default();
+                    self.show_toast("Steam QR girişi iptal edildi.");
+                }
+                UiAction::DisconnectSteam => {
+                    if let Some(flag) = self.steam_qr_cancel.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    let _ = self.db.delete_secret(db::SECRET_KEY_STEAM_COOKIE);
+                    let _ = self.db.delete_secret(db::SECRET_KEY_STEAM_REFRESH_TOKEN);
+                    let _ = self.db.delete_secret(db::SECRET_KEY_STEAM_ACCOUNT);
+                    let _ = self.db.clear_steam_matches();
+                    self.steam_connected = false;
+                    self.steam_account_name = None;
+                    self.steam_matches.clear();
+                    self.steam_qr_status = SteamQrStatus::default();
+                    self.show_toast("Steam bağlantısı kesildi.");
+                }
+                UiAction::DownloadSteamMatch(item) => {
+                    if item.expired || item.replay_url.trim().is_empty() {
+                        self.show_toast("Bu maçın tekrar dosyası Valve sunucularında süresi dolmuş.");
+                    } else {
+                        let _ = self.worker_tx.send(WorkerCmd::DownloadSteamMatches {
+                            items: vec![item],
+                            retention_limit: self.settings.demo_retention_limit,
+                        });
+                    }
+                }
+                UiAction::DownloadAllNewSteamMatches => {
+                    let pending: Vec<SteamMatchItem> = self
+                        .steam_matches
+                        .iter()
+                        .filter(|i| !i.analyzed && !i.expired && !i.replay_url.trim().is_empty())
+                        .cloned()
+                        .collect();
+                    if pending.is_empty() {
+                        self.show_toast("İndirilecek yeni Steam maçı yok.");
+                    } else {
+                        let count = pending.len();
+                        let _ = self.worker_tx.send(WorkerCmd::DownloadSteamMatches {
+                            items: pending,
+                            retention_limit: self.settings.demo_retention_limit,
+                        });
+                        self.show_toast(format!("{count} yeni Steam maçı indirme kuyruğuna alındı."));
+                    }
                 }
                 UiAction::SyncFaceit => {
                     let api_key = self
@@ -875,21 +1103,214 @@ impl TracerApp {
         }
     }
 
+    fn trigger_steam_sync(&mut self, auto_download_newest: bool) {
+        let cookie = self
+            .db
+            .get_secret(db::SECRET_KEY_STEAM_COOKIE)
+            .ok()
+            .flatten()
+            .and_then(|s| integrations::dpapi::unprotect_or_passthrough(&s).ok());
+        let refresh_token = self
+            .db
+            .get_secret(db::SECRET_KEY_STEAM_REFRESH_TOKEN)
+            .ok()
+            .flatten()
+            .and_then(|s| integrations::dpapi::unprotect_or_passthrough(&s).ok());
+        let api_key = self
+            .db
+            .get_secret(db::SECRET_KEY_STEAM_WEB_API)
+            .ok()
+            .flatten()
+            .and_then(|s| integrations::dpapi::unprotect_or_passthrough(&s).ok());
+        let existing_ids: HashSet<String> = self.matches.iter().map(|m| m.id.clone()).collect();
+        let existing_files: HashSet<String> = self
+            .matches
+            .iter()
+            .map(|m| m.file_name.to_lowercase())
+            .collect();
+        self.last_steam_sync = Instant::now();
+        let _ = self.worker_tx.send(WorkerCmd::SyncSteam {
+            steam_id_64: self.settings.steam_id_64.clone(),
+            cookie,
+            refresh_token,
+            account_name: self.steam_account_name.clone(),
+            web_api_key: api_key,
+            auth_code: self.settings.steam_auth_code.clone(),
+            known_share_code: self.settings.steam_known_share_code.clone(),
+            auto_download_newest,
+            retention_limit: self.settings.demo_retention_limit,
+            existing_ids,
+            existing_files,
+        });
+    }
+
+    fn start_steam_qr_login(&mut self, ctx: &egui::Context) {
+        if let Some(prev) = self.steam_qr_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.steam_qr_cancel = Some(Arc::clone(&cancel));
+        self.steam_qr_status = SteamQrStatus {
+            phase: SteamQrPhase::Starting,
+            challenge_url: None,
+            account_name: None,
+            steam_id_64: None,
+            message: "Steam sunucularından QR kodu isteniyor…".to_string(),
+        };
+
+        let tx = self.worker_ev_tx.clone();
+        let rep = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("tracer-steam-qr".to_string())
+            .spawn(move || {
+                let emit = |st: SteamQrStatus| {
+                    let _ = tx.send(WorkerEvent::SteamQrUpdate(st));
+                    rep.request_repaint();
+                };
+
+                let mut session = match integrations::steam_qr::begin_qr_session() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        emit(SteamQrStatus {
+                            phase: SteamQrPhase::Error,
+                            message: format!("QR başlatılamadı: {e}"),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                };
+
+                emit(SteamQrStatus {
+                    phase: SteamQrPhase::WaitingScan,
+                    challenge_url: Some(session.challenge_url.clone()),
+                    message: "Telefonundaki Steam Guard uygulaması ile QR kodu tara.".to_string(),
+                    ..Default::default()
+                });
+
+                let started = Instant::now();
+                let timeout = Duration::from_secs(150);
+
+                while !cancel.load(Ordering::Relaxed) {
+                    if started.elapsed() >= timeout {
+                        emit(SteamQrStatus {
+                            phase: SteamQrPhase::Expired,
+                            message: "QR kodun süresi doldu; 'Steam QR ile Giriş Yap' ile yenileyin."
+                                .to_string(),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+
+                    let wait_ms = (session.interval_secs.clamp(2.0, 5.0) * 1000.0) as u64;
+                    let mut slept = 0u64;
+                    while slept < wait_ms {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                        slept += 200;
+                    }
+
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+
+                    match integrations::steam_qr::poll_qr_session(&mut session) {
+                        Ok(integrations::steam_qr::QrPollOutcome::Waiting) => {}
+                        Ok(integrations::steam_qr::QrPollOutcome::Scanned) => {
+                            emit(SteamQrStatus {
+                                phase: SteamQrPhase::Scanned,
+                                challenge_url: Some(session.challenge_url.clone()),
+                                message: "QR okundu! Lütfen Steam mobil uygulamasından girişi onaylayın."
+                                    .to_string(),
+                                ..Default::default()
+                            });
+                        }
+                        Ok(integrations::steam_qr::QrPollOutcome::Rotated { new_challenge_url }) => {
+                            emit(SteamQrStatus {
+                                phase: SteamQrPhase::WaitingScan,
+                                challenge_url: Some(new_challenge_url),
+                                message: "Güvenlik için QR yenilendi; yeni kodu tara.".to_string(),
+                                ..Default::default()
+                            });
+                        }
+                        Ok(integrations::steam_qr::QrPollOutcome::Expired) => {
+                            emit(SteamQrStatus {
+                                phase: SteamQrPhase::Expired,
+                                message: "QR oturumu sonlandı; tekrar deneyin.".to_string(),
+                                ..Default::default()
+                            });
+                            return;
+                        }
+                        Ok(integrations::steam_qr::QrPollOutcome::Approved {
+                            refresh_token,
+                            account_name,
+                            ..
+                        }) => {
+                            emit(SteamQrStatus {
+                                phase: SteamQrPhase::Finishing,
+                                message: "Oturum çerezleri oluşturuluyor…".to_string(),
+                                ..Default::default()
+                            });
+                            match integrations::steam_qr::finalize_web_cookies(
+                                &refresh_token,
+                                None,
+                                Some(&account_name),
+                            ) {
+                                Ok(web) => {
+                                    let _ = tx.send(WorkerEvent::SteamQrSucceeded {
+                                        steam_id_64: web.steam_id_64,
+                                        account_name: web.account_name,
+                                        refresh_token,
+                                        cookie_header: web.cookie_header,
+                                    });
+                                    rep.request_repaint();
+                                }
+                                Err(e) => {
+                                    emit(SteamQrStatus {
+                                        phase: SteamQrPhase::Error,
+                                        message: format!("Oturum tamamlanamadı: {e}"),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            emit(SteamQrStatus {
+                                phase: SteamQrPhase::Error,
+                                message: format!("QR kontrol hatası: {e}"),
+                                ..Default::default()
+                            });
+                            return;
+                        }
+                    }
+                }
+            });
+    }
+
     fn apply_mini_hud_window(&self, ctx: &egui::Context, mini: bool) {
         if mini {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
                 egui::WindowLevel::AlwaysOnTop,
             ));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(320.0, 200.0)));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
                 MINI_WIN_W,
                 MINI_WIN_H,
             )));
         } else {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
+                MIN_MAIN_W,
+                MIN_MAIN_H,
+            )));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
                 MAIN_WIN_W,
                 MAIN_WIN_H,
             )));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
         }
     }
 
@@ -983,6 +1404,16 @@ impl eframe::App for TracerApp {
             self.trigger_local_scan(self.settings.auto_analyze_demos);
         }
 
+        // Auto-sync connected Steam GCPD matches every 5 minutes when CS2 is NOT active
+        if self.qa.is_none()
+            && self.steam_connected
+            && self.last_steam_sync.elapsed() >= Duration::from_secs(300)
+            && !self.cs2_active_flag.load(Ordering::Relaxed)
+            && !self.worker_active_flag.load(Ordering::Relaxed)
+        {
+            self.trigger_steam_sync(self.settings.auto_analyze_demos);
+        }
+
         // Auto-expire toast
         if let Some(until) = self.toast_until {
             if Instant::now() >= until {
@@ -1063,6 +1494,11 @@ impl eframe::App for TracerApp {
             parse_status: parse_ref,
             status_toast: self.status_toast.as_deref(),
             last_feedback_log: &self.last_feedback_log,
+            steam_qr: &self.steam_qr_status,
+            steam_connected: self.steam_connected,
+            steam_account_name: self.steam_account_name.as_deref(),
+            steam_matches: &self.steam_matches,
+            downloading_replay_id: self.downloading_replay_id.as_deref(),
         };
         let actions = ui::render_app(ui, &mut self.ui_state, &uctx);
         if !actions.is_empty() {
@@ -1097,6 +1533,9 @@ impl eframe::App for TracerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(flag) = self.steam_qr_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         let _ = self.worker_tx.send(WorkerCmd::Shutdown);
         if let Some(ref mut srv) = self.gsi_server {
             srv.stop();
@@ -1198,38 +1637,116 @@ fn spawn_worker_thread(
                     WorkerCmd::SyncSteam {
                         steam_id_64,
                         cookie,
+                        refresh_token,
+                        account_name,
                         web_api_key,
                         auth_code,
                         known_share_code,
+                        auto_download_newest,
+                        retention_limit,
+                        existing_ids,
+                        existing_files,
                     } => {
-                        let mut count = 0usize;
-                        if let Some(c) = cookie.as_deref().filter(|s| !s.trim().is_empty()) {
-                            let mut total = 0usize;
-                            let mut last_err = None;
-                            for &(tab, _label) in integrations::steam::GCPD_TABS {
-                                match integrations::steam::fetch_gcpd_matches_via_cookie(
-                                    steam_id_64.trim(),
-                                    c,
-                                    tab,
+                        let mut active_cookie = cookie.filter(|s| !s.trim().is_empty());
+                        let mut renewed_cookie: Option<String> = None;
+
+                        let needs_renew = match active_cookie.as_deref() {
+                            Some(c) => integrations::steam_qr::is_cookie_expiring_soon(c, 300),
+                            None => refresh_token.is_some(),
+                        };
+                        if needs_renew {
+                            if let Some(ref rt) = refresh_token.as_deref().filter(|s| !s.trim().is_empty()) {
+                                if let Ok(web) = integrations::steam_qr::finalize_web_cookies(
+                                    rt,
+                                    if steam_id_64.trim().is_empty() { None } else { Some(steam_id_64.trim()) },
+                                    account_name.as_deref(),
                                 ) {
-                                    Ok(entries) => total += entries.len(),
-                                    Err(e) => last_err = Some(e),
+                                    renewed_cookie = Some(web.cookie_header.clone());
+                                    active_cookie = Some(web.cookie_header);
                                 }
                             }
-                            count = total;
-                            if count > 0 {
-                                let _ = ev_tx.send(WorkerEvent::Notification {
-                                    category: "steam".to_string(),
-                                    message: format!("Steam GCPD: {count} maç bulundu."),
-                                });
-                            } else if let Some(e) = last_err {
-                                let _ = ev_tx.send(WorkerEvent::Toast(format!(
-                                    "Steam GCPD hatası: {e}"
-                                )));
+                        }
+
+                        if let Some(c) = active_cookie.as_deref() {
+                            let res = integrations::steam::fetch_all_gcpd_matches(
+                                steam_id_64.trim(),
+                                c,
+                            );
+                            let res = match res {
+                                Err(ref e)
+                                    if (e.contains("süresi doldu") || e.contains("reddedildi"))
+                                        && refresh_token.is_some() =>
+                                {
+                                    if let Some(ref rt) = refresh_token {
+                                        if let Ok(web) = integrations::steam_qr::finalize_web_cookies(
+                                            rt,
+                                            if steam_id_64.trim().is_empty() { None } else { Some(steam_id_64.trim()) },
+                                            account_name.as_deref(),
+                                        ) {
+                                            renewed_cookie = Some(web.cookie_header.clone());
+                                            integrations::steam::fetch_all_gcpd_matches(
+                                                &web.steam_id_64,
+                                                &web.cookie_header,
+                                            )
+                                        } else {
+                                            res
+                                        }
+                                    } else {
+                                        res
+                                    }
+                                }
+                                other => other,
+                            };
+
+                            match res {
+                                Ok(items) => {
+                                    let count = items.len();
+                                    let newest_pending = if auto_download_newest && !cs2_active.load(Ordering::Relaxed) {
+                                        items
+                                            .iter()
+                                            .find(|item| {
+                                                let base = integrations::steam::replay_file_base(&item.replay_url)
+                                                    .map(|b| format!("{b}.dem").to_lowercase())
+                                                    .unwrap_or_default();
+                                                !item.expired
+                                                    && !item.replay_url.trim().is_empty()
+                                                    && !existing_ids.contains(&item.id)
+                                                    && (base.is_empty() || !existing_files.contains(&base))
+                                            })
+                                            .cloned()
+                                    } else {
+                                        None
+                                    };
+                                    let _ = ev_tx.send(WorkerEvent::SteamMatchesFetched {
+                                        items,
+                                        renewed_cookie,
+                                    });
+                                    if count > 0 {
+                                        let _ = ev_tx.send(WorkerEvent::Notification {
+                                            category: "steam".to_string(),
+                                            message: format!("Steam GCPD: {count} maç güncellendi."),
+                                        });
+                                    }
+                                    if let Some(pending) = newest_pending {
+                                        download_and_analyze_steam_items(
+                                            vec![pending],
+                                            retention_limit,
+                                            &ev_tx,
+                                            &worker_active,
+                                            &egui_ctx,
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(WorkerEvent::Toast(format!(
+                                        "Steam GCPD hatası: {e}"
+                                    )));
+                                }
                             }
                         } else if let Some(key) =
                             web_api_key.as_deref().filter(|s| !s.trim().is_empty())
                         {
+                            let mut count = 0usize;
                             match integrations::steam::fetch_next_match_share_codes(
                                 key,
                                 steam_id_64.trim(),
@@ -1244,14 +1761,26 @@ fn spawn_worker_thread(
                                     )));
                                 }
                             }
+                            let _ = ev_tx.send(WorkerEvent::SteamSynced(count));
                         } else {
                             let _ = ev_tx.send(WorkerEvent::Toast(
-                                "Steam için Ayarlar'dan GCPD cookie veya Web API Key girin."
+                                "Maç Kütüphanesi'nden 'Steam QR ile Giriş Yap' butonuna tıklayın."
                                     .to_string(),
                             ));
                         }
-                        let _ = ev_tx.send(WorkerEvent::SteamSynced(count));
                         egui_ctx.request_repaint();
+                    }
+                    WorkerCmd::DownloadSteamMatches {
+                        items,
+                        retention_limit,
+                    } => {
+                        download_and_analyze_steam_items(
+                            items,
+                            retention_limit,
+                            &ev_tx,
+                            &worker_active,
+                            &egui_ctx,
+                        );
                     }
                     WorkerCmd::SyncFaceit { api_key, nickname } => {
                         let Some(key) = api_key.as_deref().filter(|s| !s.trim().is_empty()) else {
@@ -1364,6 +1893,107 @@ fn spawn_worker_thread(
                 }
             }
         });
+}
+
+// ---------------------------------------------------------------------------
+// Steam Replay Download & Analyze Helper
+// ---------------------------------------------------------------------------
+
+fn download_and_analyze_steam_items(
+    items: Vec<SteamMatchItem>,
+    retention_limit: u32,
+    ev_tx: &mpsc::Sender<WorkerEvent>,
+    worker_active: &Arc<AtomicBool>,
+    egui_ctx: &egui::Context,
+) {
+    let managed_dir = integrations::watcher::default_managed_demos_dir();
+    if let Err(e) = std::fs::create_dir_all(&managed_dir) {
+        let _ = ev_tx.send(WorkerEvent::Toast(format!("Demo klasörü oluşturulamadı: {e}")));
+        return;
+    }
+
+    worker_active.store(true, Ordering::Relaxed);
+    let cancel = AtomicBool::new(false);
+
+    for item in items {
+        let base = match integrations::steam::replay_file_base(&item.replay_url) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = ev_tx.send(WorkerEvent::Toast(format!("Geçersiz replay URL: {e}")));
+                continue;
+            }
+        };
+        let dest = managed_dir.join(format!("{base}.dem"));
+
+        let _ = ev_tx.send(WorkerEvent::SteamDownloadState(Some(item.id.clone())));
+        let _ = ev_tx.send(WorkerEvent::ParseProgress {
+            label: format!("{} ({}) indiriliyor…", item.map_name, item.score_text),
+            progress: 0.05,
+        });
+        egui_ctx.request_repaint();
+
+        let tx_dl = ev_tx.clone();
+        let ctx_dl = egui_ctx.clone();
+        let map_label = item.map_name.clone();
+        let dl_result = integrations::steam::download_and_decompress_bz2(
+            &item.replay_url,
+            &dest,
+            &cancel,
+            |downloaded, total| {
+                let frac = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (downloaded as f32 / t as f32).clamp(0.0, 1.0) * 0.65)
+                    .unwrap_or(0.25);
+                let mb = downloaded as f32 / (1024.0 * 1024.0);
+                let _ = tx_dl.send(WorkerEvent::ParseProgress {
+                    label: format!("{map_label} indiriliyor ({mb:.1} MB)…"),
+                    progress: frac,
+                });
+                ctx_dl.request_repaint();
+            },
+        );
+
+        match dl_result {
+            Ok(dem_path) => {
+                let tx_p = ev_tx.clone();
+                let ctx_p = egui_ctx.clone();
+                let ml = item.map_name.clone();
+                let progress_cb = move |p: f32, stage: &str| {
+                    let _ = tx_p.send(WorkerEvent::ParseProgress {
+                        label: format!("{ml}: {stage}"),
+                        progress: 0.65 + p * 0.35,
+                    });
+                    ctx_p.request_repaint();
+                };
+                match demo::parse_demo_file(&dem_path, Some(&progress_cb)) {
+                    Ok(mut record) => {
+                        record.source = model::MatchSource::SteamGcpd;
+                        if item.timestamp > 0 {
+                            record.match_timestamp = item.timestamp;
+                        }
+                        let _ = ev_tx.send(WorkerEvent::DemoAnalyzed {
+                            record: Box::new(record),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = ev_tx.send(WorkerEvent::DemoFailed {
+                            file_name: format!("{base}.dem"),
+                            error: e,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = ev_tx.send(WorkerEvent::Toast(format!("İndirme hatası: {e}")));
+            }
+        }
+    }
+
+    let _ = ev_tx.send(WorkerEvent::SteamDownloadState(None));
+    let _ = integrations::watcher::enforce_retention(&managed_dir, retention_limit);
+    worker_active.store(false, Ordering::Relaxed);
+    crate::tray::trim_working_set();
+    egui_ctx.request_repaint();
 }
 
 // ---------------------------------------------------------------------------
@@ -1484,10 +2114,12 @@ fn main() -> eframe::Result<()> {
         )
     };
 
+    let is_qa = qa_dir.is_some();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("TRACER v2.0 — CS2 Analiz & Kural Bazlı Koç")
         .with_inner_size([MAIN_WIN_W, MAIN_WIN_H])
-        .with_min_inner_size([320.0, 200.0]);
+        .with_min_inner_size([MIN_MAIN_W, MIN_MAIN_H])
+        .with_maximized(!is_qa);
 
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
@@ -1496,7 +2128,6 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
-        persist_window: false,
         ..Default::default()
     };
 

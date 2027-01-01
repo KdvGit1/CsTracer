@@ -1,6 +1,6 @@
 use crate::model::{
     AppSettings, MatchListEntry, MatchRecord, MatchSource, NotificationItem, PlayerMatchStats,
-    ProgressSnapshot, RuleState, Severity, SquadReport,
+    ProgressSnapshot, RuleState, Severity, SquadReport, SteamMatchItem,
 };
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -18,6 +18,8 @@ const SETTINGS_KEY_APP: &str = "app_settings";
 pub const SECRET_KEY_FACEIT_API: &str = "dpapi_faceit_key";
 pub const SECRET_KEY_FACEIT_DOWNLOAD: &str = "dpapi_faceit_download_token";
 pub const SECRET_KEY_STEAM_COOKIE: &str = "dpapi_steam_cookie";
+pub const SECRET_KEY_STEAM_REFRESH_TOKEN: &str = "dpapi_steam_refresh_token";
+pub const SECRET_KEY_STEAM_ACCOUNT: &str = "steam_account_name";
 pub const SECRET_KEY_STEAM_WEB_API: &str = "dpapi_steam_web_api_key";
 
 pub type DbResult<T> = Result<T, DbError>;
@@ -345,6 +347,14 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_strat_feedback_squad
                 ON strat_feedback(squad_id, timestamp DESC, id DESC);
+
+            CREATE TABLE IF NOT EXISTS steam_scanned_matches (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                match_timestamp INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_steam_scanned_matches_ts
+                ON steam_scanned_matches(match_timestamp DESC, id DESC);
             ",
         )?;
         Ok(())
@@ -875,6 +885,56 @@ impl Database {
         let updated = conn.execute("UPDATE notifications SET read = 1 WHERE read = 0", [])?;
         Ok(updated)
     }
+
+    pub fn save_steam_matches(&self, items: &[SteamMatchItem]) -> DbResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut serialized: Vec<(&str, String, i64)> = Vec::with_capacity(items.len());
+        for item in items {
+            let payload_json = serde_json::to_string(item)?;
+            serialized.push((item.id.as_str(), payload_json, item.timestamp));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO steam_scanned_matches (id, payload_json, match_timestamp)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    match_timestamp = excluded.match_timestamp",
+            )?;
+            for (id, payload_json, ts) in serialized {
+                stmt.execute(params![id, payload_json, ts])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_steam_matches(&self) -> DbResult<Vec<SteamMatchItem>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json
+             FROM steam_scanned_matches
+             ORDER BY match_timestamp DESC, id DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            out.push(serde_json::from_str(&json)?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_steam_matches(&self) -> DbResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM steam_scanned_matches", [])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1093,5 +1153,59 @@ mod tests {
         let _ = std::fs::remove_file(&temp_path);
         let _ = std::fs::remove_file(&wal_path);
         let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn steam_scanned_matches_sqlite_roundtrip() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        assert!(db.load_steam_matches().expect("empty load").is_empty());
+
+        let m_old = SteamMatchItem {
+            id: "match_old".to_string(),
+            replay_url: "http://replay273.valve.net/730/old.dem.bz2".to_string(),
+            map_name: "de_inferno".to_string(),
+            mode: "Rekabetçi".to_string(),
+            date_text: "2026-08-23 20:11:09 GMT".to_string(),
+            timestamp: 1_787_515_869,
+            score_text: "13 - 7".to_string(),
+            my_kda: "20/13/10".to_string(),
+            analyzed: false,
+            downloading: false,
+            expired: false,
+        };
+        let m_new = SteamMatchItem {
+            id: "match_new".to_string(),
+            replay_url: "http://replay274.valve.net/730/new.dem.bz2".to_string(),
+            map_name: "de_mirage".to_string(),
+            mode: "Premier".to_string(),
+            date_text: "2026-12-27 19:30:12 GMT".to_string(),
+            timestamp: 1_798_399_812,
+            score_text: "13 - 11".to_string(),
+            my_kda: "25/15/4".to_string(),
+            analyzed: false,
+            downloading: false,
+            expired: false,
+        };
+
+        db.save_steam_matches(&[m_old.clone(), m_new.clone()])
+            .expect("save steam matches");
+        let loaded = db.load_steam_matches().expect("load steam matches");
+        assert_eq!(loaded.len(), 2);
+        // Ordered newest-first
+        assert_eq!(loaded[0].id, "match_new");
+        assert_eq!(loaded[1].id, "match_old");
+        assert_eq!(loaded[0].my_kda, "25/15/4");
+
+        // Upsert updates existing row without duplicating
+        let mut m_old_updated = m_old;
+        m_old_updated.analyzed = true;
+        db.save_steam_matches(&[m_old_updated])
+            .expect("upsert steam match");
+        let loaded2 = db.load_steam_matches().expect("reload steam matches");
+        assert_eq!(loaded2.len(), 2);
+        assert!(loaded2[1].analyzed);
+
+        db.clear_steam_matches().expect("clear steam matches");
+        assert!(db.load_steam_matches().expect("after clear").is_empty());
     }
 }

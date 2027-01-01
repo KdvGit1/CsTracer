@@ -172,8 +172,6 @@ fn render_hero_strip(ui: &mut Ui, uctx: &UiContext<'_>) {
     };
 
     let gap = 8.0;
-    let avail = ui.available_width();
-    let card_w = ((avail - gap * 5.0) / 6.0).max(115.0);
 
     let delta_fmt = |cur: f32, prev: f32, unit: &str, lower_better: bool, decimals: usize| -> (Option<String>, Color32) {
         if prev <= 0.001 || cur <= 0.001 {
@@ -194,84 +192,92 @@ fn render_hero_strip(ui: &mut Ui, uctx: &UiContext<'_>) {
         (Some(text), col)
     };
 
-    ui.horizontal_wrapped(|ui| {
-        let (d_r, c_r) = delta_fmt(rating, r_prev, "", false, 2);
-        theme::kpi_tile(
-            ui,
-            card_w,
-            "RATING 2.1",
-            &format!("{rating:.2}"),
-            theme::rating_color(rating),
-            d_r.as_deref(),
-            c_r,
-            Some(&format!("Kariyer: {:.2}", base.career_rating)),
-        );
-
-        let (d_k, c_k) = delta_fmt(kast, k_prev, "%", false, 1);
-        theme::kpi_tile(
-            ui,
-            card_w,
-            "KAST %",
-            &format!("{kast:.1}%"),
-            if kast >= 72.0 { GOOD } else if kast >= 64.0 { TEXT_PRIMARY } else { WARN },
-            d_k.as_deref(),
-            c_k,
-            Some(&format!("Kariyer: {:.1}%", base.career_kast)),
-        );
-
-        let (d_a, c_a) = delta_fmt(adr, a_prev, "", false, 1);
-        theme::kpi_tile(
-            ui,
-            card_w,
-            "ADR",
-            &format!("{adr:.1}"),
-            if adr >= 82.0 { GOOD } else if adr >= 68.0 { TEXT_PRIMARY } else { WARN },
-            d_a.as_deref(),
-            c_a,
-            Some(&format!("Kariyer: {:.1}", base.career_adr)),
-        );
-
-        let (d_cs, c_cs) = delta_fmt(cs_pct, cs_prev, "%", false, 1);
-        theme::kpi_tile(
-            ui,
-            card_w,
-            "COUNTER-STRAFE",
-            &format!("{cs_pct:.1}%"),
-            if cs_pct >= 84.0 { GOOD } else if cs_pct >= 72.0 { WARN } else { DANGER },
-            d_cs.as_deref(),
-            c_cs,
-            Some(&format!("Kariyer: {:.1}%", base.career_counter_strafe)),
-        );
-
-        let (d_t, c_t) = delta_fmt(ttd, t_prev, "ms", true, 0);
-        theme::kpi_tile(
-            ui,
-            card_w,
-            "MEDYAN TTD",
-            &format!("{ttd:.0} ms"),
-            if ttd > 0.0 && ttd <= 240.0 {
-                GOOD
-            } else if ttd <= 330.0 {
-                TEXT_PRIMARY
-            } else {
-                WARN
-            },
-            d_t.as_deref(),
-            c_t,
-            Some(&format!("Kariyer: {:.0} ms", base.career_ttd_ms)),
-        );
-
-        let (d_h, c_h) = delta_fmt(hs, h_prev, "%", false, 1);
-        theme::kpi_tile(
-            ui,
-            card_w,
-            "HS %",
-            &format!("{hs:.1}%"),
-            TEXT_PRIMARY,
-            d_h.as_deref(),
-            c_h,
-            Some("Kafa vuruş oranı"),
-        );
+    let slots = [0u8, 1, 2, 3, 4, 5];
+    theme::equal_row(ui, &slots, gap, |ui, idx, _, col_w| match idx {
+        0 => {
+            let (d_r, c_r) = delta_fmt(rating, r_prev, "", false, 2);
+            theme::kpi_tile(
+                ui,
+                col_w,
+                "RATING 2.1",
+                &format!("{rating:.2}"),
+                theme::rating_color(rating),
+                d_r.as_deref(),
+                c_r,
+                Some(&format!("Kariyer: {:.2}", base.career_rating)),
+            );
+        }
+        1 => {
+            let (d_k, c_k) = delta_fmt(kast, k_prev, "%", false, 1);
+            theme::kpi_tile(
+                ui,
+                col_w,
+                "KAST %",
+                &format!("{kast:.1}%"),
+                if kast >= 72.0 { GOOD } else if kast >= 64.0 { TEXT_PRIMARY } else { WARN },
+                d_k.as_deref(),
+                c_k,
+                Some(&format!("Kariyer: {:.1}%", base.career_kast)),
+            );
+        }
+        2 => {
+            let (d_a, c_a) = delta_fmt(adr, a_prev, "", false, 1);
+            theme::kpi_tile(
+                ui,
+                col_w,
+                "ADR",
+                &format!("{adr:.1}"),
+                if adr >= 82.0 { GOOD } else if adr >= 68.0 { TEXT_PRIMARY } else { WARN },
+                d_a.as_deref(),
+                c_a,
+                Some(&format!("Kariyer: {:.1}", base.career_adr)),
+            );
+        }
+        3 => {
+            let (d_cs, c_cs) = delta_fmt(cs_pct, cs_prev, "%", false, 1);
+            theme::kpi_tile(
+                ui,
+                col_w,
+                "COUNTER-STRAFE",
+                &format!("{cs_pct:.1}%"),
+                if cs_pct >= 84.0 { GOOD } else if cs_pct >= 72.0 { WARN } else { DANGER },
+                d_cs.as_deref(),
+                c_cs,
+                Some(&format!("Kariyer: {:.1}%", base.career_counter_strafe)),
+            );
+        }
+        4 => {
+            let (d_t, c_t) = delta_fmt(ttd, t_prev, "ms", true, 0);
+            theme::kpi_tile(
+                ui,
+                col_w,
+                "MEDYAN TTD",
+                &format!("{ttd:.0} ms"),
+                if ttd > 0.0 && ttd <= 240.0 {
+                    GOOD
+                } else if ttd <= 330.0 {
+                    TEXT_PRIMARY
+                } else {
+                    WARN
+                },
+                d_t.as_deref(),
+                c_t,
+                Some(&format!("Kariyer: {:.0} ms", base.career_ttd_ms)),
+            );
+        }
+        _ => {
+            let (d_h, c_h) = delta_fmt(hs, h_prev, "%", false, 1);
+            theme::kpi_tile(
+                ui,
+                col_w,
+                "HS %",
+                &format!("{hs:.1}%"),
+                TEXT_PRIMARY,
+                d_h.as_deref(),
+                c_h,
+                Some("Kafa vuruş oranı"),
+            );
+        }
     });
 }
 

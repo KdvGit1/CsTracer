@@ -1,10 +1,14 @@
-use crate::model::MatchSource;
+use crate::model::{MatchSource, SteamQrPhase};
 use crate::theme::{
-    self, ACCENT_GOLD, BG_WELL, CT_BLUE, DANGER, GOOD, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
-    T_SAND,
+    self, ACCENT_GOLD, BG_WELL, BORDER, BORDER_STRONG, CT_BLUE, DANGER, GOOD, TEXT_DIM,
+    TEXT_PRIMARY, TEXT_SECONDARY, T_SAND, WARN,
 };
 use crate::ui::{AnalysisSubTab, MatchResultFilter, NavTab, UiAction, UiContext, UiState};
-use eframe::egui::{self, Align, ComboBox, Grid, Layout, Stroke, Ui};
+pub use crate::ui::paint_qr_code;
+use eframe::egui::{
+    self, Align, Align2, ComboBox, CornerRadius, FontId, Grid, Layout, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, vec2,
+};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -48,16 +52,23 @@ pub fn render(
 
         // Quick external sync readiness summary
         ui.horizontal_wrapped(|ui| {
-            let steam_ok = !uctx.settings.steam_id_64.is_empty()
+            let steam_manual_ok = !uctx.settings.steam_id_64.is_empty()
                 && !uctx.settings.steam_auth_code.is_empty();
+            let steam_ok = uctx.steam_connected || steam_manual_ok;
+            let steam_lbl = if uctx.steam_connected {
+                match uctx.steam_account_name.filter(|s| !s.is_empty()) {
+                    Some(acc) => format!("Steam: Bağlı ({acc})"),
+                    None => "Steam: Bağlı".to_owned(),
+                }
+            } else if steam_manual_ok {
+                "Steam GCPD: Hazır".to_owned()
+            } else {
+                "Steam: Bağlı Değil".to_owned()
+            };
             let faceit_ok = !uctx.settings.faceit_nickname.is_empty();
             theme::badge(
                 ui,
-                if steam_ok {
-                    "Steam GCPD: Hazır"
-                } else {
-                    "Steam GCPD: Ayar Gerekli"
-                },
+                &steam_lbl,
                 if steam_ok { GOOD } else { TEXT_DIM },
                 BG_WELL,
             );
@@ -82,7 +93,17 @@ pub fn render(
 
     ui.add_space(10.0);
 
-    // 2. Filter Bar
+    // 2. Steam QR Bağlantısı
+    render_steam_qr_card(ui, uctx, actions);
+    ui.add_space(10.0);
+
+    // 3. Steam Son Maçları (GCPD)
+    if !uctx.steam_matches.is_empty() || uctx.steam_connected {
+        render_steam_matches_card(ui, uctx, actions);
+        ui.add_space(10.0);
+    }
+
+    // 4. Filter Bar
     let mut map_options: BTreeSet<String> = BTreeSet::new();
     for m in uctx.matches {
         map_options.insert(m.map_name.clone());
@@ -421,4 +442,386 @@ pub fn render(
                 });
         }
     });
+}
+
+fn render_steam_qr_card(
+    ui: &mut Ui,
+    uctx: &UiContext<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let avail = ui.available_width();
+
+        if uctx.steam_qr.phase.is_active() {
+            let render_qr_left = |left_ui: &mut Ui| {
+                if let Some(url) = uctx
+                    .steam_qr
+                    .challenge_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    paint_qr_code(left_ui, url, 186.0);
+                } else {
+                    let (rect, _) =
+                        left_ui.allocate_exact_size(vec2(186.0, 186.0), Sense::hover());
+                    let p = left_ui.painter();
+                    p.rect_filled(rect, CornerRadius::same(6), BG_WELL);
+                    p.rect_stroke(
+                        rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, BORDER_STRONG),
+                        StrokeKind::Inside,
+                    );
+                    p.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Steam'den QR kodu alınıyor…",
+                        FontId::proportional(11.5),
+                        TEXT_SECONDARY,
+                    );
+                }
+            };
+
+            let render_qr_right = |right_ui: &mut Ui, actions: &mut Vec<UiAction>| {
+                right_ui.horizontal_wrapped(|ui| {
+                    theme::section_header(ui, "Steam QR ile Giriş", None);
+                    let phase_col = match uctx.steam_qr.phase {
+                        SteamQrPhase::Starting => TEXT_SECONDARY,
+                        SteamQrPhase::WaitingScan => ACCENT_GOLD,
+                        SteamQrPhase::Scanned => CT_BLUE,
+                        SteamQrPhase::Finishing => GOOD,
+                        _ => TEXT_DIM,
+                    };
+                    theme::badge(
+                        ui,
+                        uctx.steam_qr.phase.label_tr(),
+                        phase_col,
+                        theme::with_alpha(phase_col, 24),
+                    );
+                });
+
+                right_ui.add_space(6.0);
+
+                theme::well_frame().show(right_ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for step in [
+                        "1. Telefonda Steam uygulamasını aç",
+                        "2. Steam Guard → QR Kodu Tara",
+                        "3. Girişi onayla — maçların otomatik çekilecek",
+                    ] {
+                        ui.label(theme::ui_text(step, 12.5, TEXT_PRIMARY));
+                    }
+                });
+
+                if !uctx.steam_qr.message.trim().is_empty() {
+                    right_ui.add_space(6.0);
+                    right_ui.horizontal_wrapped(|ui| {
+                        let (dot_r, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
+                        let dot_col = match uctx.steam_qr.phase {
+                            SteamQrPhase::Scanned => CT_BLUE,
+                            SteamQrPhase::Finishing => GOOD,
+                            _ => ACCENT_GOLD,
+                        };
+                        ui.painter().circle_filled(dot_r.center(), 3.2, dot_col);
+                        ui.label(theme::ui_text(&uctx.steam_qr.message, 12.0, TEXT_SECONDARY));
+                    });
+                }
+
+                right_ui.add_space(8.0);
+                right_ui.horizontal_wrapped(|ui| {
+                    if theme::subtle_button(ui, "Yeni QR").clicked() {
+                        actions.push(UiAction::StartSteamQr);
+                    }
+                    if theme::danger_button(ui, "İptal").clicked() {
+                        actions.push(UiAction::CancelSteamQr);
+                    }
+                });
+            };
+
+            if avail >= 450.0 {
+                let ratio = (200.0 / avail).clamp(0.18, 0.48);
+                theme::split_2_seq(ui, ratio, 14.0, |left_ui, right_ui| {
+                    render_qr_left(left_ui);
+                    render_qr_right(right_ui, actions);
+                });
+            } else {
+                render_qr_left(ui);
+                ui.add_space(10.0);
+                render_qr_right(ui, actions);
+            }
+        } else if uctx.steam_connected {
+            let acc_name = uctx
+                .steam_account_name
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    uctx.steam_qr
+                        .account_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let sid_opt = uctx
+                .steam_qr
+                .steam_id_64
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    (!uctx.settings.steam_id_64.trim().is_empty())
+                        .then_some(uctx.settings.steam_id_64.as_str())
+                });
+            let has_downloadable = uctx.steam_matches.iter().any(|m| {
+                !m.analyzed
+                    && !m.expired
+                    && !m.downloading
+                    && uctx.downloading_replay_id != Some(m.id.as_str())
+            });
+
+            let render_left = |left_ui: &mut Ui| {
+                left_ui.horizontal_wrapped(|ui| {
+                    theme::badge(ui, "Steam Bağlı", GOOD, theme::with_alpha(GOOD, 24));
+                    if let Some(name) = acc_name {
+                        ui.label(theme::ui_text(name, 13.5, TEXT_PRIMARY).strong());
+                    }
+                    if let Some(sid) = sid_opt {
+                        theme::mono_badge(ui, sid, TEXT_SECONDARY, BG_WELL);
+                    }
+                });
+            };
+
+            let render_right = |right_ui: &mut Ui, actions: &mut Vec<UiAction>| {
+                right_ui.horizontal_wrapped(|ui| {
+                    if theme::subtle_button(ui, "Güncel Maçları Çek").clicked() {
+                        actions.push(UiAction::SyncSteam);
+                    }
+                    if enabled_accent_button(ui, "Tüm Yenileri İndir & Analiz Et", has_downloadable)
+                        .clicked()
+                    {
+                        actions.push(UiAction::DownloadAllNewSteamMatches);
+                    }
+                    if theme::danger_button(ui, "Çıkış").clicked() {
+                        actions.push(UiAction::DisconnectSteam);
+                    }
+                });
+            };
+
+            if avail >= 740.0 {
+                theme::split_2_seq(ui, 0.44, 12.0, |left_ui, right_ui| {
+                    render_left(left_ui);
+                    right_ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if theme::danger_button(ui, "Çıkış").clicked() {
+                            actions.push(UiAction::DisconnectSteam);
+                        }
+                        if enabled_accent_button(
+                            ui,
+                            "Tüm Yenileri İndir & Analiz Et",
+                            has_downloadable,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::DownloadAllNewSteamMatches);
+                        }
+                        if theme::subtle_button(ui, "Güncel Maçları Çek").clicked() {
+                            actions.push(UiAction::SyncSteam);
+                        }
+                    });
+                });
+            } else {
+                render_left(ui);
+                ui.add_space(6.0);
+                render_right(ui, actions);
+            }
+        } else {
+            let render_left = |left_ui: &mut Ui| {
+                left_ui.horizontal_wrapped(|ui| {
+                    theme::section_header(ui, "Steam Hesabını Bağla", None);
+                    match uctx.steam_qr.phase {
+                        SteamQrPhase::Error => {
+                            theme::badge(ui, "Hata", DANGER, theme::with_alpha(DANGER, 24));
+                        }
+                        SteamQrPhase::Expired => {
+                            theme::badge(ui, "Süresi Doldu", WARN, theme::with_alpha(WARN, 24));
+                        }
+                        _ => {
+                            theme::badge(ui, "Bağlı Değil", TEXT_DIM, BG_WELL);
+                        }
+                    }
+                });
+                left_ui.add_space(4.0);
+                left_ui.label(theme::ui_text(
+                    "Telefonundaki Steam Guard uygulaması ile QR okut; güncel Rekabetçi / Premier / Wingman maçların otomatik gelsin.",
+                    12.0,
+                    TEXT_SECONDARY,
+                ));
+                if matches!(
+                    uctx.steam_qr.phase,
+                    SteamQrPhase::Error | SteamQrPhase::Expired
+                ) && !uctx.steam_qr.message.trim().is_empty()
+                {
+                    left_ui.add_space(4.0);
+                    let msg_col = if uctx.steam_qr.phase == SteamQrPhase::Error {
+                        DANGER
+                    } else {
+                        WARN
+                    };
+                    left_ui.label(theme::ui_text(&uctx.steam_qr.message, 11.5, msg_col));
+                }
+            };
+
+            if avail >= 600.0 {
+                theme::split_2_seq(ui, 0.72, 12.0, |left_ui, right_ui| {
+                    render_left(left_ui);
+                    right_ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if theme::accent_button(ui, "Steam QR ile Giriş Yap").clicked() {
+                            actions.push(UiAction::StartSteamQr);
+                        }
+                    });
+                });
+            } else {
+                render_left(ui);
+                ui.add_space(8.0);
+                if theme::accent_button(ui, "Steam QR ile Giriş Yap").clicked() {
+                    actions.push(UiAction::StartSteamQr);
+                }
+            }
+        }
+    });
+}
+
+fn render_steam_matches_card(
+    ui: &mut Ui,
+    uctx: &UiContext<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let pending_cnt = uctx
+            .steam_matches
+            .iter()
+            .filter(|m| !m.analyzed && !m.expired)
+            .count();
+        let sub = if uctx.steam_matches.is_empty() {
+            "Henüz listelenmiş maç yok".to_owned()
+        } else {
+            format!("{} maç · {} indirilebilir", uctx.steam_matches.len(), pending_cnt)
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            theme::section_header(ui, "Steam Son Maçları (GCPD)", Some(&sub));
+            if uctx.steam_connected {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::subtle_button(ui, "Güncel Maçları Çek").clicked() {
+                        actions.push(UiAction::SyncSteam);
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+
+        if uctx.steam_matches.is_empty() {
+            ui.label(theme::ui_text(
+                "Henüz GCPD maçı çekilmedi. Güncel Rekabetçi, Premier ve Yoldaş maçlarınızı görmek için 'Güncel Maçları Çek' butonunu kullanın.",
+                12.0,
+                TEXT_DIM,
+            ));
+            return;
+        }
+
+        ScrollArea::horizontal()
+            .id_salt("steam_gcpd_matches_hscroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                Grid::new("steam_gcpd_matches_table")
+                    .num_columns(6)
+                    .striped(true)
+                    .spacing([14.0, 7.0])
+                    .show(ui, |ui| {
+                        for h in ["Harita", "Mod", "Tarih", "Skor", "K/D/A", "Durum / İşlem"] {
+                            ui.label(theme::ui_text(h, 11.0, TEXT_DIM).strong());
+                        }
+                        ui.end_row();
+
+                        for item in uctx.steam_matches {
+                            ui.label(
+                                theme::ui_text(
+                                    crate::ui::display_map_name(&item.map_name),
+                                    12.5,
+                                    TEXT_PRIMARY,
+                                )
+                                .strong(),
+                            );
+
+                            let mode_lbl = if item.mode.trim().is_empty() {
+                                "Rekabetçi"
+                            } else {
+                                item.mode.as_str()
+                            };
+                            theme::mono_badge(ui, mode_lbl, CT_BLUE, BG_WELL);
+
+                            let date_str = if !item.date_text.trim().is_empty() {
+                                item.date_text.clone()
+                            } else {
+                                theme::format_unix_tr(item.timestamp)
+                            };
+                            ui.label(theme::mono_text(date_str, 11.5, TEXT_SECONDARY));
+
+                            let score = if item.score_text.trim().is_empty() {
+                                "—"
+                            } else {
+                                item.score_text.as_str()
+                            };
+                            ui.label(theme::mono_text(score, 12.0, TEXT_PRIMARY).strong());
+
+                            let kda = if item.my_kda.trim().is_empty() {
+                                "—"
+                            } else {
+                                item.my_kda.as_str()
+                            };
+                            ui.label(theme::mono_text(kda, 12.0, TEXT_SECONDARY));
+
+                            let is_downloading = item.downloading
+                                || uctx.downloading_replay_id == Some(item.id.as_str());
+                            if item.analyzed {
+                                theme::badge(
+                                    ui,
+                                    "Analiz Edildi",
+                                    GOOD,
+                                    theme::with_alpha(GOOD, 22),
+                                );
+                            } else if is_downloading {
+                                theme::badge(
+                                    ui,
+                                    "İndiriliyor…",
+                                    ACCENT_GOLD,
+                                    theme::with_alpha(ACCENT_GOLD, 24),
+                                );
+                            } else if item.expired {
+                                theme::badge(ui, "Süresi Doldu", TEXT_DIM, BG_WELL);
+                            } else if theme::accent_button(ui, "İndir & Analiz Et").clicked() {
+                                actions.push(UiAction::DownloadSteamMatch(item.clone()));
+                            }
+
+                            ui.end_row();
+                        }
+                    });
+            });
+    });
+}
+
+fn enabled_accent_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
+    let (fg, fill, stroke_col) = if enabled {
+        (
+            ACCENT_GOLD,
+            theme::with_alpha(ACCENT_GOLD, 24),
+            theme::with_alpha(ACCENT_GOLD, 160),
+        )
+    } else {
+        (TEXT_DIM, BG_WELL, BORDER)
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(theme::ui_text(label, 12.0, fg).strong())
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke_col))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SMALL)),
+    )
 }

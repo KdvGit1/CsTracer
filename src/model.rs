@@ -1084,3 +1084,69 @@ pub struct MatchListEntry {
     pub my_adr: Option<f32>,
     pub my_won: Option<bool>,
 }
+
+// ---------------------------------------------------------------------------
+// Steam QR Authentication & GCPD Recent Match Sync
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SteamQrPhase {
+    #[default]
+    Idle,
+    Starting,
+    WaitingScan,
+    Scanned,
+    Finishing,
+    Connected,
+    Expired,
+    Error,
+}
+
+impl SteamQrPhase {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            SteamQrPhase::Idle => "Bağlı Değil",
+            SteamQrPhase::Starting => "QR Oluşturuluyor",
+            SteamQrPhase::WaitingScan => "Tarama Bekleniyor",
+            SteamQrPhase::Scanned => "Mobilde Onay Bekleniyor",
+            SteamQrPhase::Finishing => "Oturum Açılıyor",
+            SteamQrPhase::Connected => "Bağlandı",
+            SteamQrPhase::Expired => "Süresi Doldu",
+            SteamQrPhase::Error => "Hata",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            SteamQrPhase::Starting
+                | SteamQrPhase::WaitingScan
+                | SteamQrPhase::Scanned
+                | SteamQrPhase::Finishing
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SteamQrStatus {
+    pub phase: SteamQrPhase,
+    pub challenge_url: Option<String>,
+    pub account_name: Option<String>,
+    pub steam_id_64: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SteamMatchItem {
+    pub id: String,
+    pub replay_url: String,
+    pub map_name: String,
+    pub mode: String,
+    pub date_text: String,
+    pub timestamp: i64,
+    pub score_text: String,
+    pub my_kda: String,
+    pub analyzed: bool,
+    pub downloading: bool,
+    pub expired: bool,
+}
